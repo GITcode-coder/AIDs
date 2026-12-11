@@ -1490,6 +1490,7 @@ end.rcode-->
 #######1. clean the data 
 project_root <- c("~/Desktop/AIDS-2024")
 input_dir <- file.path(project_root, "input")
+#The original data are stored in ~/Desktop/AIDS-2024/input and cannot be made publicly available for confidentiality reasons.
 run_id <- format(Sys.time(), "%Y%m%d_%H%M%S")
 #run_id <-c("20261011_202715")
 output_dir <- file.path(project_root, paste0("audit_rerun_", run_id))
@@ -4180,13 +4181,13 @@ main_script_dir <- tryCatch(
   dirname(normalizePath(knitr::current_input())),
   error=function(e) getwd()
 )
-supplemental_name <- "supplemental_mi_projection(2).R"
+supplemental_name <- "supplemental_mi_code.R"
 candidates <- c(
   file.path(input_dir, supplemental_name),
   file.path(main_script_dir, supplemental_name)
 )
 existing <- candidates[file.exists(candidates)]
-if (!length(existing)) stop("Cannot find supplemental_mi_projection.R")
+if (!length(existing)) stop("Cannot find supplemental_mi_code.R")
 source(existing[1])
 
 if (exists("flw_mids") && inherits(flw_mids, "mids")) {
