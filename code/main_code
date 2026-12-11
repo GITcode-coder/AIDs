@@ -1,0 +1,4256 @@
+<html>
+
+<head>
+<title>AIDs_github</title>
+</head>
+
+<body>
+<p>function <p>
+<!--begin.rcode
+  sample_tran_time <- function(kappa, lambda,x_list,beta_list, beta_row_index, patient_id, entry_time, tmax, q,K,interval=1) {
+    # Generate uniform random number
+    U <- runif(1)
+    if (U <= 0) return(Inf)
+    if (U >= 1) return(entry_time)
+    
+    entry_time_int <- ceiling(entry_time)
+    
+    max_search_time <- tmax
+    
+    for (t in entry_time_int:max_search_time) {
+      cumulative_hazard <- 0
+      
+      for (s in entry_time_int:t) {
+        s_state <- s - entry_time
+        if (s_state <= 0) next
+        
+        # h0(t) = lambda * kappa * t^(kappa-1)
+        h0 <- lambda * kappa * (s_state)^(kappa - 1)
+        time_idx <- min(max(1, as.integer(ceiling(s_state / interval))),K)
+        exposure_time_idx <- min(max(1, as.integer(ceiling(s / interval))),K)
+        eta <- 0
+        for (j in 1:q) {
+          x_j <- x_list[[j]][patient_id, exposure_time_idx]
+          beta_j <- beta_list[[j]][beta_row_index, time_idx]
+          eta <- eta + x_j * beta_j
+        }
+        
+        # 离散时间的风险贡献
+        cumulative_hazard <- cumulative_hazard + h0 * exp(eta)
+      }
+      
+      # 检查是否发生事件
+      if (exp(-cumulative_hazard) < U) {
+        return(t)
+      }
+    }
+    
+    # 搜索至随访终点仍未发生事件：用 Inf 表示无事件。
+# 若事件恰好在 tmax 发生，上面的 return(t) 会返回 tmax。
+    return(Inf)
+  }
+  sim_one_patient <- function(patient_id, params, tmax = K, start_state,x_list,beta_list) {
+    current_state <- start_state
+    entry_time <- 0
+    traj <- data.frame(time = entry_time, state = current_state, event = "Enter")
+    
+    while (current_state != "Death" & entry_time < tmax) {
+      
+      possible_trans <- Filter(function(x) x[1] == current_state, params)
+      if (length(possible_trans) == 0) break
+      
+      times <- numeric(length(possible_trans))
+      
+      for (j in 1:length(possible_trans)) {
+        trans <- possible_trans[[j]]
+        kappa <- as.numeric(trans[3])
+        lambda <- as.numeric(trans[4])
+        beta_row_index <- as.numeric(trans[5]) # m=1,2,3,4
+        
+        t_sample <- sample_tran_time(kappa, lambda, x_list,beta_list,  beta_row_index, patient_id, entry_time, tmax, q,K,interval=1)
+        times[j] <- t_sample
+      }
+      
+      # 对竞争转移时间取最小值：
+      # 有限值（包括 tmax）表示观察到事件时间；
+      # Inf 表示随访期内没有观察到事件。
+      # which.min(times) 用于确定最早时间对应的转移。
+      next_time <- min(times)
+      if (next_time > tmax) break
+      
+      idx <- which.min(times)
+      next_state <- possible_trans[[idx]][2]
+      
+      traj <- rbind(traj,
+                    data.frame(time = next_time, 
+                               state = next_state, 
+                               event = "Transfer"))
+      
+      current_state <- next_state
+      entry_time <- next_time
+    
+      if (nrow(traj) > 300) break
+    }
+    
+    if (current_state != "Death" & entry_time < tmax) {
+      traj <- rbind(traj,
+                    data.frame(time = tmax,
+                               state = current_state,
+                               event = "Censored"))
+    }
+    
+    return(traj)
+  }
+  sur_traj <- function(traj, tp) {
+    states <- rep(NA, length(tp))
+    for (i in 1:length(tp)) {
+      t <- tp[i]
+      
+      idx <- which(traj$time <= t)
+      if (length(idx) > 0) {
+        states[i] <- traj$state[max(idx)]
+      }
+    }
+    return(states)
+  }
+  data_sur_extract<-function(wide_data,x_list,q){
+    library(foreach)
+    library(iterators)
+    library(parallel)
+    library(doParallel)
+    library(data.table)
+    C0<-c()
+    cl <- makeCluster(7) 
+    registerDoParallel(cl)
+    #generate chain data
+    data<-wide_data
+    num<-dim(data)[1]
+    C0<-foreach(i = 1:num,
+                .combine = rbind,
+                .packages = c("dplyr"),
+                .errorhandling = "pass") %dopar% {
+                  #generate chain data    
+                  c<-c(0)
+                  d<-as.numeric(data[i,])
+                  sit<-min(which(is.na(d)==FALSE))#if have NA
+                  k0<-max(which(is.na(d)==FALSE))
+                  d<-d[sit:k0]
+                  Time<-c(rep(1, length(d)))
+                  s<-c(rep(0, length(d)))
+                  for(t in seq_len(length(d) - 1)){
+                    Time[t+1]<-ifelse(d[t]==d[t+1],Time[t]+1,1)
+                    if ((d[t]==1)&(d[t+1]==2)) {s[t]<-1}
+                    else if ((d[t]==2)&(d[t+1]==1)) {s[t] <- 2}
+                    else if ((d[t]==1)&(d[t+1]==3)) {s[t] <- 3} 
+                    else if ((d[t]==2)&(d[t+1]==3)) {s[t] <- 4}
+                    else s[t]<-0
+                  }
+                  
+                  #covariants information
+                  X<-NA
+                  for(qq in 1:q){
+                    X<-rbind(X,x_list[[qq]][i,])}
+                  X<-as.data.frame(X[,sit:(k0-1)])
+                  X<-cbind(X[-1,1],X[-1,])
+                  
+                  
+                  #(1) A completed sojourn contributes one record to every
+                  #    transition-specific risk set emanating from its origin.
+                  #    The realized transition has event=1; competing exits have
+                  #    event=0 at exactly the same clock-reset duration.
+                  event_idx <- which(s != 0)
+                  if (length(event_idx) > 0) {
+                    for (idx in event_idx) {
+                      origin_state <- d[idx]
+                      realized_m <- abs(s[idx])
+                      candidate_m <- if (origin_state == 1) c(1, 3) else c(2, 4)
+                      for (m0 in candidate_m) {
+                        ci <- as.matrix(t(c(
+                          ID = i,
+                          y = Time[idx],
+                          m = m0,
+                          sigema = as.integer(m0 == realized_m),
+                          K = idx+sit,
+                          X = X[,idx+1]
+                        )))
+                        c <- rbind(c, ci)
+                      }
+                    }
+                  }
+                  #(2) No transfer occurred at the last point in time
+                  if(last(Time)>1){
+                    if(last(d)==1|last(d)==2){#censoring data
+                      ci2<-as.matrix(t(c(ID=i,y=last(Time)-1,m=last(d),sigema=0,K=k0,X=X[,length(d)])))
+                      ci3<-as.matrix(t(c(ID=i,y=last(Time)-1,m=last(d)+2,sigema=0,K=k0,X=X[,length(d)])))
+                      #m=1 in the last time correspond the censoring data of m=1/m=3;
+                      #m=2 in the last time correspond the censoring data of m=2/m=4
+                      c<-rbind(c,ci2,ci3)}
+                  }
+                  
+                  #(3) pfs-d/pfs-pd-d
+                  if(d[1]==1){
+                    death_idx <- which(d == 3)[1]
+                    if (is.na(death_idx)) {
+                    ci4<-as.matrix(t(c(ID=i,y=length(d)-1,m=5,sigema=0,K=k0,X=X[,length(d)])))
+                    c<-rbind(c,ci4)}
+                  else if (death_idx > 1) {
+                      ci5<-as.matrix(t(c(ID=i,y=death_idx-1,m=5,sigema=1,K=death_idx+sit-1,X=X[,death_idx])))
+                      c<-rbind(c,ci5) }
+                    }
+                  
+                  c<-c[-1,]
+                  return(c)
+                }
+    stopCluster(cl)
+    C1<-as.data.frame(C0)
+    names(C1)[names(C1) == "sigema"] <- "sigema"
+    return(C1)
+  }
+  data_sur_extract_no_foreach <- function(wide_data, x_list, q) {
+  C0 <- c()
+
+  # generate chain data
+  data <- wide_data
+  num <- dim(data)[1]
+
+  for (i in seq_len(num)) {
+    # generate chain data
+    c <- c(0)
+    d <- as.numeric(data[i, ])
+    sit <- min(which(is.na(d) == FALSE)) # if have NA
+    k0 <- max(which(is.na(d) == FALSE))
+    d <- d[sit:k0]
+
+    Time <- c(rep(1, length(d)))
+    s <- c(rep(0, length(d)))
+
+    for (t in seq_len(length(d) - 1)) {
+      Time[t + 1] <- ifelse(d[t] == d[t + 1], Time[t] + 1, 1)
+
+      if ((d[t] == 1) & (d[t + 1] == 2)) {
+        s[t] <- 1
+      } else if ((d[t] == 2) & (d[t + 1] == 1)) {
+        s[t] <- 2
+      } else if ((d[t] == 1) & (d[t + 1] == 3)) {
+        s[t] <- 3
+      } else if ((d[t] == 2) & (d[t + 1] == 3)) {
+        s[t] <- 4
+      } else {
+        s[t] <- 0
+      }
+    }
+
+    # covariants information
+    X <- NA
+    for (qq in 1:q) {
+      X <- rbind(X, x_list[[qq]][i, ])
+    }
+    X <- as.data.frame(X[, sit:(k0 - 1)])
+    X <- cbind(X[-1, 1], X[-1, ])
+
+    # (1) A completed sojourn contributes one record to every
+    #     transition-specific risk set emanating from its origin.
+    #     The realized transition has event=1; competing exits have
+    #     event=0 at exactly the same clock-reset duration.
+    event_idx <- which(s != 0)
+
+    if (length(event_idx) > 0) {
+      for (idx in event_idx) {
+        origin_state <- d[idx]
+        realized_m <- abs(s[idx])
+        candidate_m <- if (origin_state == 1) c(1, 3) else c(2, 4)
+
+        for (m0 in candidate_m) {
+          ci <- as.matrix(t(c(
+            ID = i,
+            y = Time[idx],
+            m = m0,
+            sigema = as.integer(m0 == realized_m),
+            K = idx + sit,
+            X = X[, idx + 1]
+          )))
+          c <- rbind(c, ci)
+        }
+      }
+    }
+
+    # (2) No transfer occurred at the last point in time
+    if (last(Time) > 1) {
+      if (last(d) == 1 | last(d) == 2) {
+        # censoring data
+        ci2 <- as.matrix(t(c(
+          ID = i, y = last(Time) - 1, m = last(d), sigema = 0,
+          K = k0, X = X[, length(d)]
+        )))
+        ci3 <- as.matrix(t(c(
+          ID = i, y = last(Time) - 1, m = last(d) + 2, sigema = 0,
+          K = k0, X = X[, length(d)]
+        )))
+
+        # m=1 in the last time correspond the censoring data of m=1/m=3;
+        # m=2 in the last time correspond the censoring data of m=2/m=4
+        c <- rbind(c, ci2, ci3)
+      }
+    }
+
+    # (3) pfs-d/pfs-pd-d
+    if (d[1] == 1) {
+      death_idx <- which(d == 3)[1]
+
+      if (is.na(death_idx)) {
+        ci4 <- as.matrix(t(c(
+          ID = i, y = length(d) - 1, m = 5, sigema = 0,
+          K = k0, X = X[, length(d)]
+        )))
+        c <- rbind(c, ci4)
+      } else if (death_idx > 1) {
+        ci5 <- as.matrix(t(c(
+          ID = i, y = death_idx - 1, m = 5, sigema = 1,
+          K = death_idx + sit - 1, X = X[, death_idx]
+        )))
+        c <- rbind(c, ci5)
+      }
+    }
+
+    c <- c[-1, ]
+    C0 <- rbind(C0, c)
+  }
+
+  C1 <- as.data.frame(C0)
+  names(C1)[names(C1) == "sigema"] <- "sigema"
+  return(C1)
+}
+  make_person_period_data <- function(data_sur, dat_x_var, m, K) {
+    idx_m <- which(data_sur$m == m)
+    rows <- vector("list", length(idx_m))
+    for (j in seq_along(idx_m)) {
+      r <- idx_m[j]
+      patient_row <- as.integer(data_sur$ID[r])
+      duration <- as.integer(data_sur$y[r])
+      end_month <- as.integer(data_sur$K[r])
+      if (is.na(patient_row) || patient_row < 1L || patient_row > nrow(dat_x_var) ||
+          is.na(duration) || duration < 1L || duration > K) {
+        stop("Invalid risk record in person-period Cox data")
+      }
+      calendar_month <- seq.int(end_month - duration + 1L, end_month)
+      if (any(calendar_month < 1L | calendar_month > ncol(dat_x_var))) {
+        stop("ART history cannot be aligned in person-period Cox data")
+      }
+      art <- as.numeric(dat_x_var[patient_row, calendar_month])
+      if (anyNA(art)) stop("Missing ART exposure in person-period Cox data")
+      rows[[j]] <- data.frame(
+        ID = patient_row,
+        start = 0:(duration - 1L),
+        stop = seq_len(duration),
+        delta = c(rep(0, duration - 1L), as.numeric(data_sur$sigema[r])),
+        group = art
+      )
+    }
+    do.call(rbind, rows)
+  }
+  beta_of_HR_cox<-function(data_sur,M){
+    library(survival)
+    HR_cox<-matrix(0,M,3)
+    for(m in seq_len(M)){
+      data0<-data_sur[which(data_sur$m==m),]
+      data<-list(y=data0$y,group=data0$X,delta=data0$sigema)
+      res.cox <- coxph(Surv(y, delta) ~ group, data = data)
+      sum<-summary(res.cox)
+      HR_cox[m,]<-cbind(sum$coefficients[2],sum$conf.int[3],sum$conf.int[4])
+    }
+    colnames(HR_cox)<-c("HR","low","upr")
+    return(HR_cox)
+  }
+
+  beta_of_HR_TV <- function(data_sur, dat_x_var, M, K) {
+    library(survival)
+    HR_TV <- matrix(NA_real_, nrow=K, ncol=M * 3)
+    time_grid <- seq_len(K)
+    log_time <- log(time_grid)
+    time_parallel <- system.time({
+      for (m in seq_len(M)) {
+        data <- make_person_period_data(data_sur, dat_x_var, m, K)
+        fit <- coxph(Surv(start, stop, delta) ~ group + tt(group) + cluster(ID),
+                     data = data,
+                     tt = function(x, t, ...) x * log(pmax(t, 1)))
+        coefficient <- coef(fit)
+        covariance <- vcov(fit)
+        coefficient_index <- match(c("group", "tt(group)"), names(coefficient))
+        beta_hat <- coefficient[coefficient_index]
+        variance_hat <- covariance[coefficient_index, coefficient_index, drop=FALSE]
+        design_matrix <- cbind(main_effect=1, time_interaction=log_time)
+        log_hr <- as.numeric(design_matrix %*% beta_hat)
+        log_hr_variance <- rowSums((design_matrix %*% variance_hat) * design_matrix)
+        log_hr_se <- sqrt(pmax(log_hr_variance, 0))
+        critical_value <- qnorm(0.975)
+        result <- cbind(HR=exp(log_hr),
+                        low=exp(log_hr-critical_value*log_hr_se),
+                        upr=exp(log_hr+critical_value*log_hr_se))
+        columns <- ((m-1)*3+1):((m-1)*3+3)
+        HR_TV[, columns] <- result
+      }
+    })
+    colnames(HR_TV) <- unlist(lapply(seq_len(M), function(m) {
+      c(paste0("TVC.",m), paste0("TVC_lwr.",m), paste0("TVC_upr.",m))
+    }))
+    HR_TV <- as.data.frame(HR_TV)
+    HR_TV$elapsed <- as.numeric(time_parallel["elapsed"])
+    HR_TV
+  }
+
+  beta_of_bcmc<-function(data_sur,dat_x_var,M,K,s0,lamstar,seed_base=20261010L){
+    library(job)
+    library(rjags)
+    library(coda)
+    library(R2jags)
+    library(lattice)
+    library(MCMCvis)
+    library(foreach)
+    library(iterators)
+    library(parallel)
+    library(doParallel)
+    library(data.table)
+    library(doRNG)
+    a <- 0:K
+    
+    cl <- parallel::makeCluster(7)
+  on.exit(parallel::stopCluster(cl), add = TRUE)
+  doParallel::registerDoParallel(cl)
+    time_parallel <- system.time({
+
+      beta_post_0<-foreach(m = 1:M,
+                          .packages = c("R2jags","coda","lattice","MCMCvis"),
+                          .errorhandling = "stop") %dorng% {
+                            idx_m <- which(data_sur$m == m)
+sur_y <- as.numeric(data_sur$y[idx_m])
+sur_sigema <- as.numeric(data_sur$sigema[idx_m])
+row <- length(sur_y)
+sur_X <- matrix(0, nrow = row, ncol = K)
+
+for (i in seq_len(row)) {
+  patient_row <- as.integer(data_sur$ID[idx_m[i]])
+  duration <- as.integer(sur_y[i])
+  end_month <- as.integer(data_sur$K[idx_m[i]])
+
+  if (is.na(duration) || duration < 1L || duration > K) {
+    stop("Invalid sojourn duration")
+  }
+  calendar_month <- seq.int(end_month - duration + 1L, end_month)
+
+  if (is.na(patient_row) || patient_row < 1L ||
+      patient_row > nrow(dat_x_var) || any(calendar_month < 1L) ||
+      any(calendar_month > ncol(dat_x_var))) {
+    stop("ART history cannot be aligned with risk record")
+  }
+
+  art_history <- as.numeric(dat_x_var[patient_row, calendar_month])
+  if (anyNA(art_history)) {
+    stop("Missing ART exposure in active risk interval")
+  }
+  sur_X[i, seq_len(duration)] <- art_history
+}
+                            
+                            row<-length(sur_y)
+                            
+                            H <- matrix(0, nrow = row, ncol = K)
+                            N <- matrix(0, nrow = row, ncol = K)
+
+for (kk in seq_len(K)) {
+  lo <- a[kk]
+  hi <- a[kk + 1L]
+
+  for (i in seq_len(row)) {
+    # 该记录在当前整月区间中的实际暴露时长。
+    H[i, kk] <- max(0,min(sur_y[i], hi) - lo)
+
+    # 事件时长落在 (lo, hi] 时，事件归入当前区间。
+    N[i, kk] <- as.integer(
+      sur_sigema[i] == 1 &&
+        sur_y[i] > lo &&
+        sur_y[i] <= hi
+    )
+  }
+}
+                          
+                            beta1<-rep(0,K)
+                            lam1<-rep(0,K)
+                            f1<-rep(0,K)
+                            e1<-rep(0,K)
+                            sigma_beta<-c()
+                            
+                            # (1) Define the model as a string
+                            model_string <- textConnection("
+  model{
+# Likelihood Construction
+for(i in 1:row){
+for(kk in 1:K){
+N[i,kk]~ dpois(exp(beta1[kk]*(sur_X[i,kk]))*H[i,kk]*lam1[kk])
+}}
+
+  # Prior for lambdas
+w<-0.01
+for(kk in 1:K){ # prior on baseline hazard bits
+f1[kk] <- w*(a[kk+1]-a[kk])
+e1[kk] <- lamstar*f1[kk]
+lam1[kk]~dgamma(e1[kk],f1[kk])
+}
+
+
+# Inferences for the HRs and prior on the betas
+# relative hazard
+  v1 <- 1000
+  # 1. β₁ ~ N(0, v₁²)
+  beta1[1] ~ dnorm(0, 1/(v1*v1))#sd[1]
+
+  # 2.# σ_β² ：half-Cauchy(0, s0)
+ sigma_beta ~ dt(0, 1/pow(s0, 2), 1) T(0,) 
+sigma_beta_sq <- pow(sigma_beta, 2)    
+  
+  # 2. j=2,...,K: (β_j - β_{j-1}) ~ N(0, σ_β²)
+  for(kk in 2:K) {
+    beta1[kk] ~ dnorm(beta1[kk-1], 1/(sigma_beta_sq))
+  }
+  
+}")
+#(2)load the data,specify initial values and compile the mcmc code
+data_list <- list(row=row,sur_X=sur_X,N=N,H=H,K=K,a=a,s0=s0,lamstar=lamstar)
+sigma_beta_init <- 1.0  
+lam1_init <- rep(0.1, K)
+beta_init<-rep(0, K)
+beta_init[1] <- rnorm(1, 0, 0.1) 
+for(kk in 2:K) {beta_init[kk] <- beta_init[kk-1] + rnorm(1, 0, 0.01) }
+n.chains <- 2
+inits <- lapply(seq_len(n.chains), function(chain_id) {
+  list(
+    beta1 = beta_init,
+    lam1 = lam1_init,
+    sigma_beta = sigma_beta_init,
+    .RNG.name = "base::Wichmann-Hill",
+    .RNG.seed = as.integer(seed_base + 10000L * m + chain_id)
+  )
+})
+                    
+n.adapt <- 2000
+n.burnin <- 5000
+n.iter <- 10000
+thin <- 1
+
+model <- jags.model(model_string,data = data_list,inits = inits,n.chains = n.chains,n.adapt = n.adapt)
+#(3) Run 5,000 burn-in iterations and retain
+#     10,000 post-burn-in iterations per chain.
+update(model,n.burnin,progress.bar="none")
+params <- c("beta1","lam1")#,"lam","S.pos","S.neg","S.diff")
+sample <- coda.samples(model,variable.names=params,n.iter=n.iter, thin=thin,progress.bar="none")#thinning=1，iterations=10000
+
+# (4) Summarize the output
+sum<-summary(sample)
+sample_combined <- do.call(rbind,lapply(sample, as.matrix))
+beta_names <- paste0("beta1[", 1:K, "]")
+stopifnot(all(beta_names %in% colnames(sample_combined)))
+beta_samples <- sample_combined[,beta_names,drop = FALSE]
+lambda_names <- paste0("lam1[", 1:K, "]")
+stopifnot(all(lambda_names %in% colnames(sample_combined)))
+lambda_samples <- sample_combined[, lambda_names, drop = FALSE]
+variable_names <- colnames(sample_combined)
+outcome <- data.frame(
+  mean = colMeans(sample_combined),
+  lwr = apply(sample_combined, 2, quantile,probs = 0.025, names= FALSE),
+  upr = apply(sample_combined, 2, quantile,probs = 0.975, names = FALSE),
+  row.names = variable_names)
+total_ess <- effectiveSize(sample)
+gelman_diag <- gelman.diag(sample,autoburnin = FALSE,multivariate = FALSE)
+rhat_values <- gelman_diag$psrf[, "Point est."]
+info<-cbind(total_ess,rhat_values)
+return(list(outcome=outcome, beta_samples=beta_samples,
+            lambda_samples=lambda_samples, info=info))
+ }
+})  
+    beta_post_all <- do.call(cbind, lapply(beta_post_0, function(x) x$outcome))
+    bcmc_posterior <- lapply(beta_post_0,function(x) {x$beta_samples})
+    names(bcmc_posterior) <- paste0("transition_",seq_along(bcmc_posterior))
+    lambda_posterior <- lapply(beta_post_0, function(x) x$lambda_samples)
+    names(lambda_posterior) <- paste0("transition_", seq_along(lambda_posterior))
+    info_all <- cbind(do.call(cbind, lapply(beta_post_0, function(x) x$info)),as.numeric(time_parallel["elapsed"]))
+    return(list(beta_post_all=beta_post_all, bcmc_posterior=bcmc_posterior,
+                lambda_posterior=lambda_posterior, info_all=info_all))
+  }
+bcmc_fitting<-function(bcmc,bcmc_posterior,M,K){
+bcmc_wei<-beta_fit_wei(bcmc,bcmc_posterior,M,K)
+bcmc_lin<-beta_fit_lin(bcmc,bcmc_posterior,M,K)
+bcmc_splin_1<-beta_fit_splin(bcmc,bcmc_posterior,M,K,3)
+bcmc_splin_2<-beta_fit_splin(bcmc,bcmc_posterior,M,K,4)
+bcmc_splin_3<-beta_fit_splin(bcmc,bcmc_posterior,M,K,5)
+bcmc_splin_4<-beta_fit_splin(bcmc,bcmc_posterior,M,K,6)
+bcmc_fit_all<-list()
+zbic_all_0 <- matrix(NA_real_, nrow = M, ncol = 7L)
+selected_model <- integer(M)
+for(m in 1:M){
+  col<-(m-1)*3+1
+  y0<-bcmc[,col]
+  bcmc_all<-list(bcmc_wei[[m]],bcmc_lin[[m]],bcmc_splin_1[[m]],bcmc_splin_2[[m]],bcmc_splin_3[[m]],bcmc_splin_4[[m]])
+  zbic_all <- c(0)
+    n_parm <- c(2,2,3,4,5,6)
+ bic_scores <- rep(Inf, length(bcmc_all))
+
+  for (mod in seq_along(bcmc_all)) {
+    candidate <- as.matrix(bcmc_all[[mod]])
+
+    if (nrow(candidate) != length(y0) ||
+        ncol(candidate) < 3L ||
+        any(!is.finite(candidate[, 1:3, drop = FALSE])) ||
+        any(candidate[, 1:3, drop = FALSE] <= 0)) {
+      next
+    }
+
+    score <- zbic(
+      y_true = y0,
+      y_pred = log(candidate[, 1]),
+      n_parm = n_parm[mod],
+      tau = log(1.25)
+    )
+
+    if (is.finite(score)) {
+      bic_scores[mod] <- score
+    }
+  }
+
+  if (!any(is.finite(bic_scores))) {
+    stop("Transition ", m, ": all candidate HR smoothing models are invalid.")
+  }
+
+  best_mod <- which.min(bic_scores)
+  zbic_all_0[m, ] <- c(bic_scores, best_mod)
+  selected_model[m] <- best_mod
+  bcmc_fit_all[[m]] <- bcmc_all[[best_mod]]
+} 
+return(bcmc_fit_all)
+}
+
+smooth_bcmc_curve <- function(y, model, m, spline_df  = NULL){
+    K_now <- length(y)
+    if (model == "linear") {
+      dat_fit<-as.data.frame(cbind(y,1:K_now))
+      colnames(dat_fit)<-c("y","x")
+      fit<-lm(y~x,data=dat_fit)
+      return(as.numeric(fitted(fit)))
+    }
+    if (model == "spline") {
+      library(splines)
+      x<-1:K_now
+      fit <- smooth.spline(x,y,df = spline_df ,all.knots = TRUE)
+      fitted_values <- predict(fit,x = x)$y
+      return(as.numeric(fitted_values))
+    }
+    if (model == "weibull") {
+      base <- 1
+      inter <- 1
+      x_new <- seq_len(K_now)
+      positive_area <- sum(pmax(y - 1, 0) * inter, na.rm = TRUE)
+      negative_area <- sum(pmax(1 - y, 0) * inter, na.rm = TRUE)
+      direction <- if (positive_area >= negative_area) 1 else -1
+      y_adj <- if (direction == 1) pmax(y - base, 0) else pmax(base - y, 0)
+      redu <- sum(y_adj* inter, na.rm = TRUE)
+      if (!is.finite(redu) || redu <= .Machine$double.eps) {return(rep(base, K_now))}
+      y_norm <- y_adj / redu
+      prob_vec <- abs(y_norm)
+      prob_vec <- prob_vec / sum(prob_vec)
+    weibull_nll <- function(log_par) {
+    shape <- exp(log_par[1])
+    scale <- exp(log_par[2])
+
+    log_density <- dweibull(x_new,shape = shape,scale = scale,log = TRUE)
+   if (any(!is.finite(log_density))) {
+      return(.Machine$double.xmax)
+    }
+
+    -sum(prob_vec * log_density)
+  }
+
+  scale_start <- max(
+    sum(x_new * prob_vec),
+    .Machine$double.eps
+  )
+
+  fit <- tryCatch(
+    optim(
+      par = log(c(shape = 1, scale = scale_start)),
+      fn = weibull_nll,
+      method = "L-BFGS-B",
+      lower = log(c(0.05, 0.05)),
+      upper = log(c(50, 10 * K_now))
+    ),
+    error = function(e) NULL
+  )
+  if (is.null(fit) || fit$convergence != 0) {
+    shape0 <- 1
+    scale0 <- scale_start
+  } else {
+    shape0 <- exp(fit$par[1])
+    scale0 <- exp(fit$par[2])
+  }
+weibull_density <- dweibull(x_new,shape = shape0,scale = scale0)
+density_area <- sum(weibull_density * inter)
+if (!is.finite(density_area) ||
+    density_area <= .Machine$double.eps) {return(rep(base, K_now))}
+weibull_density <- weibull_density / density_area
+  weibull_scaled <- base + weibull_density * redu * direction
+  return(as.numeric(weibull_scaled))
+    }
+  }
+
+smooth_bcmc_curve_positive <- function(y, model, m, spline_df = NULL) {
+  y <- as.numeric(y)
+
+  if (any(!is.finite(y)) || any(y <= 0)) {
+    return(rep(NA_real_, length(y)))
+  }
+
+  direct_fit <- tryCatch(
+    smooth_bcmc_curve(y, model, m, spline_df),
+    error = function(e) NULL
+  )
+
+  valid_hr <- !is.null(direct_fit) &&
+    length(direct_fit) == length(y) &&
+    all(is.finite(direct_fit)) &&
+    all(direct_fit > 0)
+
+  if (valid_hr) {
+    return(as.numeric(direct_fit))
+  }
+
+  # 直接在 HR 尺度的平滑结果无效时，改在 log-HR 尺度拟合。
+  log_fit <- tryCatch(
+    smooth_bcmc_curve(log(y), model, m, spline_df),
+    error = function(e) NULL
+  )
+
+  if (is.null(log_fit) ||
+      length(log_fit) != length(y) ||
+      any(!is.finite(log_fit))) {
+    return(rep(NA_real_, length(y)))
+  }
+
+  hr_fit <- exp(log_fit)
+
+  if (any(!is.finite(hr_fit)) || any(hr_fit <= 0)) {
+    return(rep(NA_real_, length(y)))
+  }
+
+  as.numeric(hr_fit)
+}
+
+smooth_bcmc_posterior <- function(mean_hr, posterior_hr, model, m, spline_df = NULL) {
+  mean_hr <- as.numeric(mean_hr)
+  posterior_hr <- as.matrix(posterior_hr)
+
+  fitted_mean <- smooth_bcmc_curve_positive(
+    mean_hr, model, m, spline_df
+  )
+
+  fitted_draws <- t(vapply(
+    seq_len(nrow(posterior_hr)),
+    function(i) {
+      smooth_bcmc_curve_positive(
+        as.numeric(posterior_hr[i, ]),
+        model, m, spline_df
+      )
+    },
+    numeric(length(mean_hr))
+  ))
+
+  safe_quantile <- function(x, probability) {
+    x <- x[is.finite(x) & x > 0]
+    if (!length(x)) return(NA_real_)
+    unname(quantile(x, probs = probability))
+  }
+
+  y_lwr <- apply(
+    fitted_draws, 2, safe_quantile, probability = 0.025
+  )
+  y_upr <- apply(
+    fitted_draws, 2, safe_quantile, probability = 0.975
+  )
+
+  cbind(fitted_mean, y_lwr, y_upr)
+}
+
+
+beta_fit_wei<-function(bcmc,bcmc_posterior,M,K){
+  library(MASS)
+  bcmc_wei<-list()
+  bcmc<-as.data.frame(bcmc)
+  for(m in 1:M){
+    col<-(m-1)*3+1
+    mean<-bcmc[,col]
+    mean_hr <- exp(mean)
+    posterior_hr <- exp(bcmc_posterior[[m]])
+    bcmc_fit <- smooth_bcmc_posterior(mean_hr, posterior_hr, "weibull", m)
+    bcmc_wei[[m]]<-bcmc_fit
+    colnames(bcmc_wei[[m]])<-c("bcmc","bcmc_lwr","bcmc_upr")
+  }
+  return(bcmc_wei)
+}
+
+beta_fit_lin<-function(bcmc,bcmc_posterior,M,K){
+  bcmc_lin<-list()
+  bcmc<-as.data.frame(bcmc)
+  for(m in 1:M){
+     col<-(m-1)*3+1
+    mean<-bcmc[,col]
+    mean_hr <- exp(mean)
+    posterior_hr <- exp(bcmc_posterior[[m]])
+    bcmc_fit<-smooth_bcmc_posterior(mean_hr, posterior_hr, "linear", m)
+    bcmc_lin[[m]]<-bcmc_fit
+    colnames(bcmc_lin[[m]])<-c("bcmc","bcmc_lwr","bcmc_upr")
+  }
+  return(bcmc_lin)
+}
+
+beta_fit_splin<-function(bcmc,bcmc_posterior,M,K,spline_df){
+  bcmc_splin<-list()
+  bcmc<-as.data.frame(bcmc)
+  for(m in 1:M){
+    col<-(m-1)*3+1
+    mean<-bcmc[,col]
+    mean_hr <- exp(mean)
+    posterior_hr <- exp(bcmc_posterior[[m]])
+    bcmc_fit<-smooth_bcmc_posterior(mean_hr, posterior_hr, "spline", m, spline_df)
+    bcmc_splin[[m]]<-bcmc_fit
+    colnames(bcmc_splin[[m]])<-c("bcmc","bcmc_lwr","bcmc_upr")
+  }
+  return(bcmc_splin)
+}
+#8. zbic function
+zw_mse <- function(y_true, y_pred, tau = log(1.25)) {
+  stopifnot(length(y_true) == length(y_pred), is.finite(tau), tau > 0)
+  ok <- is.finite(y_true) & is.finite(y_pred)
+  y_true <- y_true[ok]
+  y_pred <- y_pred[ok]
+  if (!length(y_true)) return(NA_real_)
+  w <- exp(- (y_true^2) / (2 * tau^2))
+  mse <- sum(w * (y_true - y_pred)^2) / sum(w)
+  return(mse)
+}
+zbic<-function(y_true, y_pred, n_parm, tau = log(1.25)){
+  stopifnot(length(y_true) == length(y_pred), n_parm > 0)
+  ok <- is.finite(y_true) & is.finite(y_pred)
+  y_true <- y_true[ok]
+  y_pred <- y_pred[ok]
+  K_now <- length(y_true)
+  if (K_now <= 1) return(Inf)
+  loss <- max(zw_mse(y_true, y_pred, tau = tau), .Machine$double.eps)
+  zbic_values <- K_now * log(loss) + log(K_now) * n_parm
+  return(zbic_values)
+}
+
+sim_kk_tran<-function(beta_list,x_list,K,n_sim,q,p1,params){
+tp <- 0:K
+tmax <- K
+n_sim 
+discrete_chains <- list()
+
+  for (i in 1:n_sim) {
+    start_state <- sample(c("PFS", "PD"), 1, prob = c(p1, 1- p1))
+    
+    cont_traj <- sim_one_patient(i, params, tmax,start_state,x_list,beta_list)
+    states <- sur_traj(cont_traj, tp)
+    discrete_chains[[i]] <- data.frame(
+      PatientID = i,
+      Time = tp,
+      State = states
+    )
+  }
+### Convert to wide format
+library(tidyr)
+  wide_data <- do.call(rbind, lapply(discrete_chains, function(df) {
+    df$State_Num <- as.numeric(factor(df$State,
+                                      levels = c("PFS", "PD", "Death"),
+                                      labels = c(1, 2, 3)))
+    df_wide <- as.data.frame(t(df$State_Num))
+    names(df_wide) <- paste0("t_", tp)
+    df_wide
+  }))
+  wide_data<-as.data.frame(wide_data)
+  data_tran_kk<- wide_data
+  return(data_tran_kk)
+}
+safe_t_summary <- function(x) {
+  x <- x[is.finite(x)]
+
+  if (length(x) < 2) {
+    return(c(mean = NA_real_, lwr = NA_real_, upr = NA_real_))
+  }
+
+  fit <- tryCatch(t.test(x), error = function(e) NULL)
+
+  if (is.null(fit)) {
+    return(c(mean = mean(x), lwr = NA_real_, upr = NA_real_))
+  }
+
+  c(
+    mean = unname(fit$estimate),
+    lwr = unname(fit$conf.int[1]),
+    upr = unname(fit$conf.int[2])
+  )
+}
+safe_t_test <- function(x, y) {
+  x <- as.numeric(x)
+  y <- as.numeric(y)
+  x <- x[is.finite(x)]
+  y <- y[is.finite(y)]
+
+  if (length(x) < 2L || length(y) < 2L) {
+    return(c(t_value = NA_real_, p_value = NA_real_))
+  }
+
+  tt <- tryCatch(
+    stats::t.test(
+      x = x, y = y,
+      paired = FALSE,
+      var.equal = FALSE,
+      alternative = "two.sided",
+      conf.level = 0.95
+    ),
+    error = function(e) NULL
+  )
+
+  if (is.null(tt)) {
+    return(c(t_value = NA_real_, p_value = NA_real_))
+  }
+
+  c(
+    t_value = unname(tt$statistic),
+    p_value = tt$p.value
+  )
+}
+add_mc_summary <- function(rows, metric, transition, scenario, month, draws) {
+  draws <- as.numeric(draws)
+  draws <- draws[is.finite(draws)]
+  n <- length(draws)
+
+  if (!n) return(rows)
+
+  mc_mean <- mean(draws)
+  mc_sd <- if (n > 1L) stats::sd(draws) else NA_real_
+  mc_se <- if (n > 1L) mc_sd / sqrt(n) else NA_real_
+
+  rows[[length(rows) + 1L]] <- data.frame(
+    metric = metric,
+    transition = transition,
+    scenario = scenario,
+    month = month,
+    n_cycle = n,
+    mean = mc_mean,
+    mc_sd = mc_sd,
+    mc_se = mc_se,
+    conditional_mc_lwr = mc_mean - 1.96 * mc_se,
+    conditional_mc_upr = mc_mean + 1.96 * mc_se
+  )
+
+  rows
+}
+
+fit_transition_fast <- function(y,min_seg = 6L,max_transition = 24L,coarse_step = 4L) {
+  y <- as.numeric(y)
+  K <- length(y)
+  x <- seq_len(K)
+  yty <- sum(y^2)
+  tol <- 1e-10
+  
+  if (any(!is.finite(y))) {
+    stop("曲线含 NA、NaN 或 Inf。")
+  }
+  if (K < 3L * min_seg) {
+    stop("曲线长度不足以满足最短分段长度。")
+  }
+  if (max_transition < min_seg) {
+    stop("max_transition 不能小于 min_seg。")
+  }
+  
+  fit_pair <- function(tau1, tau2) {
+    X <- cbind(
+      1,
+      x,
+      pmax(x - tau1, 0),
+      pmax(x - tau2, 0)
+    )
+    
+    G <- crossprod(X)
+    rhs <- as.numeric(crossprod(X, y))
+    
+    # delta1 >= 0、delta2 >= 0，对应 beta1 <= beta2 <= beta3
+    active_sets <- list(c(3L, 4L), 3L, 4L, integer(0))
+    best_sse <- Inf
+    best_theta <- NULL
+    
+    for (active in active_sets) {
+      keep <- c(1L, 2L, active)
+      G_sub <- G[keep, keep, drop = FALSE]
+      rhs_sub <- rhs[keep]
+      
+      coef_sub <- tryCatch(
+        solve(G_sub, rhs_sub),
+        error = function(e) qr.solve(G_sub, rhs_sub)
+      )
+      
+      if (any(!is.finite(coef_sub))) next
+      
+      if (length(active)) {
+        delta_coef <- coef_sub[match(active, keep)]
+        if (any(delta_coef < -tol)) next
+      }
+      
+      theta <- numeric(4L)
+      theta[keep] <- coef_sub
+      
+      sse <- yty -
+        2 * sum(theta * rhs) +
+        as.numeric(crossprod(theta, G %*% theta))
+      sse <- max(sse, 0)
+      
+      if (sse < best_sse) {
+        best_sse <- sse
+        best_theta <- theta
+      }
+    }
+    
+    if (is.null(best_theta)) return(NULL)
+    
+    data.frame(
+      tau1 = tau1,
+      tau2 = tau2,
+      beta1 = best_theta[2],
+      beta2 = best_theta[2] + best_theta[3],
+      beta3 = best_theta[2] + best_theta[3] + best_theta[4],
+      delta1 = best_theta[3],
+      delta2 = best_theta[4],
+      sse = best_sse
+    )
+  }
+  
+  search_pairs <- function(tau1_values, tau2_values, current_best = NULL) {
+    best <- current_best
+    
+    for (tau1 in tau1_values) {
+      for (tau2 in tau2_values) {
+        transition_length <- tau2 - tau1
+        
+        # 三阶段各至少 min_seg 个时间点；
+        # 过渡阶段长度同时不得超过 max_transition
+        if (tau1 < min_seg ||
+            transition_length < min_seg ||
+            transition_length > max_transition ||
+            K - tau2 < min_seg) {
+          next
+        }
+        
+        fit <- fit_pair(tau1, tau2)
+        if (is.null(fit)) next
+        
+        if (is.null(best) || fit$sse < best$sse) {
+          best <- fit
+        }
+      }
+    }
+    
+    best
+  }
+  
+  # 粗搜索
+  coarse_values <- sort(unique(c(
+    seq.int(min_seg, K - min_seg, by = coarse_step),
+    K - min_seg
+  )))
+  
+  best <- search_pairs(coarse_values, coarse_values)
+  
+  if (is.null(best)) {
+    stop("粗搜索未找到符合阶段长度和斜率约束的节点组合。")
+  }
+  
+  # 在粗搜索最优节点附近逐月精细搜索
+  t1_refine <- seq.int(
+    max(min_seg, best$tau1 - coarse_step),
+    min(K - 2L * min_seg, best$tau1 + coarse_step)
+  )
+  t2_refine <- seq.int(
+    max(2L * min_seg, best$tau2 - coarse_step),
+    min(K - min_seg, best$tau2 + coarse_step)
+  )
+  
+  best <- search_pairs(
+    t1_refine,
+    t2_refine,
+    current_best = best
+  )
+  
+  best
+}
+analyze_med_all_cycle <- function(cycle_data,min_seg = 6L,max_transition = 24L,coarse_step = 4L) {
+  cycle_mat <- as.matrix(cycle_data)
+  storage.mode(cycle_mat) <- "numeric"
+
+  if (length(dim(cycle_mat)) != 2L || ncol(cycle_mat) == 0L) {
+    stop("cycle_data 必须是至少有一列的矩阵或二维数据框。")
+  }
+
+  n_cycle_total <- nrow(cycle_mat)
+
+  # 保留完整有限的 cycle；含 NA、NaN 或 Inf 的整行不参与分析。
+  valid_cycle <- apply(
+    cycle_mat,
+    1L,
+    function(y) all(is.finite(y))
+  )
+  cycle_mat <- cycle_mat[valid_cycle, , drop = FALSE]
+  n_cycle_used <- nrow(cycle_mat)
+
+  if (n_cycle_used < n_cycle_total) {
+    warning(
+      n_cycle_total - n_cycle_used,
+      " 个 cycle 含 NA、NaN 或 Inf，已排除；",
+      n_cycle_used, " / ", n_cycle_total,
+      " 个 cycle 用于 turning interval 分析。"
+    )
+  }
+
+  # 与 MI 函数一致：不足两个有效 cycle 时返回 NA 结果，并保留计数。
+  if (n_cycle_used < 2L) {
+    return(list(
+      y_mean = rep(NA_real_, ncol(as.matrix(cycle_data))),
+      central_interval = c(
+        start_month = NA_real_,
+        end_month = NA_real_,
+        transition_length = NA_real_
+      ),
+      uncertainty = data.frame(
+        boundary = c("Start", "End"),
+        mean_curve_estimate = NA_real_,
+        cycle_median = NA_real_,
+        lower_95 = NA_real_,
+        upper_95 = NA_real_
+      ),
+      mean_curve_fit = NULL,
+      cycle_fits = data.frame(),
+      n_cycle_used = n_cycle_used,
+      n_cycle_total = n_cycle_total
+    ))
+  }
+
+  # 代表性曲线：有效 cycle 在每个月的均值。
+  y_mean <- colMeans(cycle_mat)
+
+  mean_fit <- fit_transition_fast(
+    y = y_mean,
+    min_seg = min_seg,
+    max_transition = max_transition,
+    coarse_step = coarse_step
+  )
+
+  # 对每个有效 cycle 分别估计转折区间。
+  cycle_fits <- lapply(seq_len(n_cycle_used), function(i) {
+    fit_transition_fast(
+      y = cycle_mat[i, ],
+      min_seg = min_seg,
+      max_transition = max_transition,
+      coarse_step = coarse_step
+    )
+  })
+  cycle_fits <- do.call(rbind, cycle_fits)
+
+  uncertainty <- data.frame(
+    boundary = c("Start", "End"),
+    mean_curve_estimate = c(mean_fit$tau1, mean_fit$tau2),
+    cycle_median = c(
+      median(cycle_fits$tau1),
+      median(cycle_fits$tau2)
+    ),
+    lower_95 = c(
+      unname(quantile(cycle_fits$tau1, 0.025)),
+      unname(quantile(cycle_fits$tau2, 0.025))
+    ),
+    upper_95 = c(
+      unname(quantile(cycle_fits$tau1, 0.975)),
+      unname(quantile(cycle_fits$tau2, 0.975))
+    )
+  )
+
+  list(
+    y_mean = y_mean,
+    central_interval = c(
+      start_month = mean_fit$tau1,
+      end_month = mean_fit$tau2,
+      transition_length = mean_fit$tau2 - mean_fit$tau1
+    ),
+    uncertainty = uncertainty,
+    mean_curve_fit = mean_fit,
+    cycle_fits = cycle_fits,
+    n_cycle_used = n_cycle_used,
+    n_cycle_total = n_cycle_total
+  )
+}
+
+run_part4_ya <- function(
+    beta_list_ya, params_est_ya, K_ya, p1_ya,
+    n_sim_ya = 500L, n_cycle_ya = 100L,
+    seed_ya = 20261010L
+) {
+  required <- c(
+    "sim_kk_tran",
+    "data_sur_extract_no_foreach",
+    "safe_t_summary",
+    "analyze_med_all_cycle"
+  )
+  missing <- required[
+    !vapply(required, exists, logical(1), inherits = TRUE)
+  ]
+  if (length(missing)) {
+    stop(
+      "Part 4 module missing: ",
+      paste(missing, collapse = ", ")
+    )
+  }
+  
+  K_ya <- as.integer(K_ya)
+  n_sim_ya <- as.integer(n_sim_ya)
+  n_cycle_ya <- as.integer(n_cycle_ya)
+  
+  if (length(K_ya) != 1L || is.na(K_ya) || K_ya < 1L ||
+      length(n_sim_ya) != 1L || is.na(n_sim_ya) ||
+      n_sim_ya < 2L ||
+      length(n_cycle_ya) != 1L || is.na(n_cycle_ya) ||
+      n_cycle_ya < 2L) {
+    stop("K_ya, n_sim_ya, or n_cycle_ya is invalid.")
+  }
+  
+  if (!requireNamespace("foreach", quietly = TRUE) ||
+      !requireNamespace("doParallel", quietly = TRUE) ||
+      !requireNamespace("doRNG", quietly = TRUE)) {
+    stop("Parallel projection requires foreach, doParallel, and doRNG.")
+  }
+  library(foreach)
+  set.seed(seed_ya)
+  
+  transitions <- 1:3
+  K0 <- K_ya + 1L
+  
+  # 只需要提取中位生存时间
+  median_array <- array(
+    NA_real_,
+    dim = c(3L, K0, n_cycle_ya)
+  )
+  
+  average_finite <- function(x) {
+    x <- as.numeric(x)
+    x <- x[is.finite(x)]
+    if (length(x)) mean(x) else NA_real_
+  }
+  
+  # 简化为只拟合 KM 并提取中位数
+  estimate_one_transition <- function(risk, tr) {
+    z <- risk[risk$m == tr, , drop = FALSE]
+    
+    if (!nrow(z)) {
+      return(NA_real_)
+    }
+    
+    fit_km <- tryCatch(
+      survival::survfit(
+        survival::Surv(y, sigema) ~ 1,
+        data = z
+      ),
+      error = function(e) NULL
+    )
+    
+    if (is.null(fit_km)) {
+      NA_real_
+    } else {
+      unname(summary(fit_km)$table["median"])
+    }
+  }
+
+  estimate_env <- new.env(parent = baseenv())
+  environment(estimate_one_transition) <- estimate_env
+  
+  available_cores <- parallel::detectCores(logical = FALSE)
+  if (length(available_cores) != 1L ||
+      !is.finite(available_cores) || available_cores < 1L) {
+    available_cores <- 2L
+  }
+  default_workers <- min(8L, max(1L, available_cores - 1L))
+  n_workers <- getOption("ya_n_workers", default_workers)
+  if (length(n_workers) != 1L || !is.finite(n_workers) ||
+      n_workers < 1L || n_workers != as.integer(n_workers)) {
+    stop("Option ya_n_workers must be a positive integer.")
+  }
+  n_workers <- min(as.integer(n_workers), K0)
+
+  cl <- parallel::makeCluster(n_workers)
+  on.exit({
+    parallel::stopCluster(cl)
+    foreach::registerDoSEQ()
+  }, add = TRUE)
+  doParallel::registerDoParallel(cl)
+  doRNG::registerDoRNG(seed_ya)
+
+  q <- 1L
+  K <- K_ya
+  parallel::clusterExport(
+    cl,
+    c("sim_kk_tran", "sim_one_patient", "sample_tran_time",
+      "sur_traj", "data_sur_extract_no_foreach", "estimate_one_transition", "q", "K"),
+    envir = environment()
+  )
+
+  kk_results <- foreach::foreach(
+    kk = seq_len(K0),
+    .packages = c("survival", "dplyr", "tidyr"),
+    .noexport = c("sim_kk_tran", "data_sur_extract_no_foreach", "estimate_one_transition"),
+    .errorhandling = "stop",
+    .inorder = TRUE
+  ) %dopar% {
+    start_month <- if (kk == K0) NA_integer_ else kk
+
+    x <- matrix(0, nrow = n_sim_ya, ncol = K_ya)
+    if (!is.na(start_month)) {
+      x[, start_month:K_ya] <- 1
+    }
+    x_list <- list(Covariate1 = x)
+
+    median_by_cycle <- matrix(NA_real_, nrow = 3L, ncol = n_cycle_ya)
+
+    for (cycle in seq_len(n_cycle_ya)) {
+      cohort <- sim_kk_tran(
+        beta_list_ya, x_list, K_ya, n_sim_ya,
+        1L, p1_ya, params_est_ya
+      )
+
+      risk <- data_sur_extract_no_foreach(cohort, x_list, 1L)
+      risk <- risk[risk$m %in% c(1, 4, 5), , drop = FALSE]
+      risk$m[risk$m == 5] <- 2L  # PHIV -> Death
+      risk$m[risk$m == 4] <- 3L  # AHD -> Death
+
+      for (tr in transitions) {
+        median_by_cycle[tr, cycle] <- estimate_one_transition(risk, tr)
+      }
+    }
+
+    list(median = median_by_cycle)
+  }
+
+  for (kk in seq_len(K0)) {
+    median_array[, kk, ] <- kk_results[[kk]]$median
+  }
+  rm(kk_results)
+  
+  scenario_starts <- list(
+    control = K0,
+    ART_start_6 = 6L,
+    ART_start_12 = 12L,
+    ART_start_24 = 24L,
+    ART_start_60 = 60L,
+    ART_start_ge_72_months = c(72L, 96L, 120L, 144L)
+  )
+  scenario_starts <- lapply(scenario_starts, function(idx) {
+    idx[idx >= 1L & idx <= K0]
+  })
+  scenario_starts <- scenario_starts[lengths(scenario_starts) > 0L]
+  scenario_order <- names(scenario_starts)
+  
+  scenario_median_array <- array(
+    NA_real_,
+    dim = c(3L, length(scenario_order), n_cycle_ya),
+    dimnames = list(
+      paste0("transition_", transitions),
+      scenario_order,
+      NULL
+    )
+  )
+  
+  for (tr in transitions) {
+    for (j in seq_along(scenario_order)) {
+      starts <- scenario_starts[[scenario_order[j]]]
+      for (cycle in seq_len(n_cycle_ya)) {
+        scenario_median_array[tr, j, cycle] <-
+          average_finite(median_array[tr, starts, cycle])
+      }
+    }
+  }
+  
+  sur_med <- vector("list", 3L)
+  
+  for (tr in transitions) {
+    sur_med[[tr]] <- t(vapply(
+      seq_along(scenario_order),
+      function(j) {
+        safe_t_summary(scenario_median_array[tr, j, ])
+      },
+      numeric(3)
+    ))
+    rownames(sur_med[[tr]]) <- scenario_order
+    colnames(sur_med[[tr]]) <- c("mean", "lwr", "upr")
+  }
+  
+  figure4_med_all_cycle <- vector("list", 3L)
+  
+  for (tr in transitions) {
+    cycle_matrix <- matrix(
+      NA_real_,
+      nrow = n_cycle_ya,
+      ncol = K0
+    )
+    
+    for (kk in seq_len(K0)) {
+      cycle_matrix[, kk] <- median_array[tr, kk, ]
+    }
+    
+    colnames(cycle_matrix) <- c(
+      paste0("ART_start_", seq_len(K_ya)),
+      "control"
+    )
+    figure4_med_all_cycle[[tr]] <- cycle_matrix
+  }
+  
+  turning_interval <- lapply(transitions, function(tr) {
+    art_cycle_data <- figure4_med_all_cycle[[tr]][
+      , seq_len(K_ya), drop = FALSE
+    ]
+    
+    valid_cycle <- apply(
+      art_cycle_data,
+      1L,
+      function(x) all(is.finite(x))
+    )
+    art_cycle_data <- art_cycle_data[valid_cycle, , drop = FALSE]
+    
+    if (nrow(art_cycle_data) < 2L) {
+      return(list(
+        central_interval = c(
+          start_month = NA_real_,
+          end_month = NA_real_
+        ),
+        uncertainty = data.frame(
+          boundary = c("Start", "End"),
+          mean_curve_estimate = NA_real_,
+          cycle_median = NA_real_,
+          lower_95 = NA_real_,
+          upper_95 = NA_real_
+        ),
+        n_cycle_used = nrow(art_cycle_data),
+        n_cycle_total = n_cycle_ya
+      ))
+    }
+    
+    ans <- analyze_med_all_cycle(
+      cycle_data = art_cycle_data,
+      min_seg = 6L,
+      max_transition = 24L,
+      coarse_step = 4L
+    )
+    ans$n_cycle_used <- nrow(art_cycle_data)
+    ans$n_cycle_total <- n_cycle_ya
+    ans
+  })
+  names(turning_interval) <- paste0("transition_", transitions)
+  
+  turning_points <- do.call(rbind, lapply(transitions, function(tr) {
+    ans <- turning_interval[[tr]]
+    u <- ans$uncertainty
+    
+    data.frame(
+      transition = tr,
+      central_start_month = unname(ans$central_interval["start_month"]),
+      central_end_month = unname(ans$central_interval["end_month"]),
+      median_start_month = u$cycle_median[u$boundary == "Start"],
+      start_lower_95 = u$lower_95[u$boundary == "Start"],
+      start_upper_95 = u$upper_95[u$boundary == "Start"],
+      median_end_month = u$cycle_median[u$boundary == "End"],
+      end_lower_95 = u$lower_95[u$boundary == "End"],
+      end_upper_95 = u$upper_95[u$boundary == "End"],
+      n_cycle_used = ans$n_cycle_used,
+      n_cycle_total = ans$n_cycle_total,
+      method = "coarse-to-fine constrained three-segment piecewise-linear fit",
+      min_segment_months = 6L,
+      max_transition_months = 24L
+    )
+  }))
+  
+  list(
+    figure2_sur_med = sur_med,
+    figure4_med_all_cycle = figure4_med_all_cycle,
+    turning_points = turning_points
+  )
+}
+end.rcode-->
+
+<p>#Part 1 clean the data and #Part 2 Estimation of time-varying HR <p>
+<!--begin.rcode
+#Part 1 clean the data 
+#######1. clean the data 
+project_root <- c("~/Desktop/AIDS-2024")
+input_dir <- file.path(project_root, "input")
+run_id <- format(Sys.time(), "%Y%m%d_%H%M%S")
+#run_id <-c("20261011_202715")
+output_dir <- file.path(project_root, paste0("audit_rerun_", run_id))
+#output_dir<-c("~/Desktop/AIDS-2024/audit_rerun_20261011_202715")
+data_dir <- output_dir  # Keep existing downstream object names; this run writes only here.
+figure_dir <-file.path(data_dir, "figure")
+if (!dir.exists(input_dir)) stop("Input directory not found: ", input_dir)
+if (dir.exists(output_dir)) stop("Rerun output directory already exists: ", output_dir)
+dir.create(output_dir, showWarnings=FALSE, recursive=TRUE)
+
+run_started_at <- Sys.time()
+run_log_file <- file.path(output_dir, "run_1.log")
+log_con <- file(run_log_file, open="wt")
+sink(log_con, split=TRUE)
+sink(log_con, type="message")
+cat("Run ID:", run_id, "\nInput:", input_dir, "\nOutput:", output_dir,
+    "\nStarted:", format(run_started_at, tz="Asia/Shanghai"), "\n")
+setwd(input_dir)
+
+library(readxl)
+flw_use<- read_excel(file.path(input_dir, "flw_use.xlsx"))
+colnames(flw_use)<-c("id","flw_sta","flw_num","x","cd4","date")
+#head(flw_use)#152930
+#1). Rule out loss to follow-up
+flw0<-flw_use[-(which(flw_use$flw_sta=="失访"|flw_use$flw_sta=="查无此人（以后无需随访）")),]#149679
+#length(unique(flw0$id))#7383
+
+library("lubridate")
+flw0$year<-year(flw0$date)
+flw0$month<-month(flw0$date)
+#table(flw$year)
+#2）no prior ART use before analytic baseline January 1, 2012
+prior_art_id <- unique(
+  flw0$id[
+    !is.na(flw0$year) &
+    flw0$year < 2012 &
+    !is.na(flw0$x) &
+    flw0$x <= 3
+  ]
+)
+flw <- flw0[!(flw0$id %in% prior_art_id),,drop = FALSE]#125400
+#length(unique(flw$id))#6908
+
+#3). Corresponding month k (starting from 2012)
+flw<-flw[which(flw$year>=2012),]
+length(unique(flw$id))#6811
+flw$k<-(flw$year-2012)*12+flw$month
+
+####### multiple imputation for missing CD4 values
+flw$cd4_observed <- !is.na(flw$cd4)
+library(mice)
+
+set.seed(123)
+
+# 只对非死亡且随访状态非缺失的记录建插补数据
+imp_idx <- which(!is.na(flw$flw_sta) & flw$flw_sta != "死亡")
+
+cd4_values <- as.numeric(flw$cd4[imp_idx])
+
+# log1p 要求 CD4 >= 0
+if (any(cd4_values < 0, na.rm = TRUE)) {
+  stop("发现负的 CD4 值，请先检查原始数据。")
+}
+
+mice_data <- data.frame(
+  log_cd4 = log1p(cd4_values),
+  k = as.numeric(flw$k[imp_idx]),
+  id_cluster = as.integer(factor(flw$id[imp_idx]))
+)
+
+# 只插补 log_cd4；k 为固定效应，患者 ID 为聚类变量
+mice_method <- make.method(mice_data)
+mice_method[] <- ""
+mice_method["log_cd4"] <- "2l.pan"
+
+mice_predictor <- make.predictorMatrix(mice_data)
+mice_predictor[,] <- 0
+mice_predictor["log_cd4", "k"] <- 1
+mice_predictor["log_cd4", "id_cluster"] <- -2
+
+# 不设置 where：非死亡记录中的所有 log_cd4 缺失值都会被插补
+if (anyNA(mice_data$log_cd4)) {
+  flw_mids <- mice(
+    data = mice_data,
+    m = 5,
+    maxit = 5,
+    method = mice_method,
+    predictorMatrix = mice_predictor,
+    seed = 123,
+    printFlag = TRUE
+  )
+#
+  mice_completed_1 <- complete(flw_mids, action = 1)
+  # The primary analysis dataset is imputation 1. The end-of-file module
+  # separately reruns state/risk construction, BCMC, and Part 4 for all m sets.
+  saveRDS(flw_mids, file.path(data_dir, "flw_mids.rds"))
+  # 只把原本缺失、且属于非死亡记录的 CD4 写回
+  miss_local <- which(is.na(mice_data$log_cd4))
+  miss_original <- imp_idx[miss_local]
+
+  flw$cd4[miss_original] <- pmax(0,expm1(mice_completed_1$log_cd4[miss_local])
+  )
+}
+
+# 验证应插补的缺失值是否已补齐
+sum(is.na(flw$cd4) & !is.na(flw$flw_sta) & flw$flw_sta != "死亡")
+
+#3). cd4 status classification
+flw$status <- rep(NA, nrow(flw))
+flw$status[which(flw$flw_sta=="死亡")] <- 3
+flw$status[which(is.na(flw$status) & flw$cd4>=200)] <- 1
+flw$status[which(is.na(flw$status) & flw$cd4<200)] <- 2
+
+
+K=max(flw$k)
+id=flw$id
+status=flw$status
+k=flw$k
+#同一患者同一月份有多条记录时，取按原始行顺序遇到的第一个非缺失状态。
+ids <- unique(flw$id)
+num <- length(ids)#6811
+# 确认 K 已定义；也可以按分析需要自行指定
+stopifnot(length(K) == 1L, !is.na(K), K >= 1L)
+
+id_idx <- match(flw$id, ids)
+month_idx <- flw$k
+
+bad_month <- !is.na(month_idx) &
+  (month_idx < 1 | month_idx > K | month_idx != as.integer(month_idx))
+
+if (any(bad_month)) {
+  stop("flw$k 中有超出 1:K 或非整数的月份值。")
+}
+
+keep <- !is.na(id_idx) &
+  !is.na(month_idx) &
+  !is.na(flw$status)
+
+cell_idx <- id_idx[keep] + (as.integer(month_idx[keep]) - 1L) * num
+
+first_record <- !duplicated(cell_idx)
+
+dat_mat <- matrix(NA_real_, nrow = num, ncol = K)
+dat_mat[cell_idx[first_record]] <- as.numeric(flw$status[keep][first_record])
+
+dat <- data.frame(
+  id = ids,
+  as.data.frame(dat_mat, check.names = FALSE),
+  check.names = FALSE
+)
+names(dat) <- c("id", as.character(seq_len(K)))
+#6811
+#4）excluded in repeated measurements < Three times
+times <- aggregate(cd4_observed ~ id, data = flw, FUN = base::sum, na.rm = TRUE)
+names(times)[2] <- "times"
+eligible_id <- times$id[times$times >= 3]
+dat_1 <- dat[dat$id %in% eligible_id, ]
+dat_1<-as.data.frame(dat_1)
+dim(dat_1)[1]#5609
+
+#5). Entry age, excluding People aged<10； >65
+# Diagnosis date: first non-missing CD4-derived status from 2012 onward
+card<- read.csv(file.path(input_dir, "card_use.csv"))
+colnames(card)<-c("id","born","diagnosis_date","die_cause","die_cause_2")
+card$born_year<-year(card$born)
+card$age_diagnosis <- time_length(
+  interval(card$born, card$diagnosis_date),
+  unit = "years"
+)
+card <- card[which(
+  !is.na(card$age_diagnosis) &
+    card$age_diagnosis >= 10 &
+    card$age_diagnosis <= 65
+), ]
+card_id<- unique(card[, "id", drop = FALSE])
+dat_1_2<-merge(dat_1,card_id,by="id")
+dim(dat_1_2)[1]#5073
+#6). Exclude those who died accidentally
+card<-card[-which((card$die_cause=="艾滋病无关死亡")&((card$die_cause_2=="自杀")|(card$die_cause_2=="吸毒过量")|(card$die_cause_2=="其他非疾病外因死亡(损伤等)"))),]
+card<-as.data.frame(card)
+card_id <- unique(card[, "id", drop = FALSE])
+dat_2<-merge(dat_1_2,card_id,by="id")
+dim(dat_2)[1]#5014
+
+num=dim(dat_2)[1]
+K=max(flw$k)
+n.cores <- detectCores()
+cl <- makeCluster(n.cores-1) 
+registerDoParallel(cl)
+on.exit(parallel::stopCluster(cl), add = TRUE)
+dat_3<-foreach(i = 1:num,
+               .combine = rbind,
+                 .errorhandling = "stop") %dopar% {
+                   c <- dat_2[i, ]
+                   c0 <- as.numeric(c[-1])
+                   observed_idx <- which(!is.na(c0))
+
+  if (length(observed_idx) > 0L) {
+sit <- min(observed_idx)
+end <- max(observed_idx)
+    if (sit < end) {
+      for (m in seq.int(sit + 1L, end)) {
+        if (is.na(c0[m])) {
+          c0[m] <- c0[m - 1L]
+        }}}
+}
+  c(id = dat_2$id[i], c0)
+}
+stopCluster(cl) 
+
+colnames(dat_3)<-c("id",1:K) 
+dat_3<-as.data.frame(dat_3)
+dim(dat_3)[1]#5014
+write.csv(dat_3,file.path(data_dir, "dat_flw_1.csv"), row.names=FALSE)
+#######2. Variable division of x
+flw$X<-flw$x
+flw$X[which(flw$x<=3)]<-1
+flw$X[which(flw$x>3)]<-0
+num=length(unique(flw$id))
+K=max(flw$k)
+#同一患者同一月份有多条记录时，取按原始行顺序遇到的第一个非缺失状态。
+X_1<-matrix(NA,nrow=num,ncol=K+1)
+id=flw$id
+x=flw$X
+k=flw$k
+ids <- unique(flw$id)
+num <- length(ids)
+# 与原代码一致：K 为最大随访月份
+K <- max(flw$k, na.rm = TRUE)
+
+if (!is.finite(K) || K < 1 || K != as.integer(K)) {
+  stop("flw$k 必须包含有效的正整数月份。")
+}
+K <- as.integer(K)
+
+id_idx <- match(flw$id, ids)
+month_idx <- flw$k
+
+bad_month <- !is.na(month_idx) &
+  (month_idx < 1 | month_idx > K | month_idx != as.integer(month_idx))
+
+if (any(bad_month)) {
+  stop("flw$k 中有超出 1:K 或非整数的月份值。")
+}
+
+# 保留有患者 ID、月份和 X 值的记录
+keep <- !is.na(id_idx) &
+  !is.na(month_idx) &
+  !is.na(flw$X)
+
+# 把每个患者-月份组合映射到矩阵中的位置
+cell_idx <- id_idx[keep] +
+  (as.integer(month_idx[keep]) - 1L) * num
+
+# 同一患者同一月份只保留第一条有效记录
+first_record <- !duplicated(cell_idx)
+
+X_mat <- matrix(NA_real_, nrow = num, ncol = K)
+X_mat[cell_idx[first_record]] <- as.numeric(flw$X[keep][first_record])
+
+X_1 <- data.frame(
+  id = ids,
+  as.data.frame(X_mat, check.names = FALSE),
+  check.names = FALSE
+)
+names(X_1) <- c("id", as.character(seq_len(K)))
+X_2<-merge(X_1,dat_3,by="id")#5014
+X_2<-X_2[1:(K+1)]
+colnames(X_2)<-c("id",1:K) 
+X_2[,-1]<-apply(X_2[,-1],2,function(x){as.numeric(x)})
+X_2<-as.data.frame(X_2)
+num <- dim(X_2)[1]
+K <- max(flw$k) 
+stopifnot(ncol(X_2) == K + 1L)
+stopifnot(ncol(X_2) == K + 1L)
+
+id_col <- X_2[[1]]
+X_mat <- as.matrix(X_2[, -1, drop = FALSE])
+storage.mode(X_mat) <- "numeric"
+
+# 首月缺失填 0
+X_mat[is.na(X_mat[, 1]), 1] <- 0
+
+# 后续月份缺失时沿用上月值
+if (ncol(X_mat) > 1L) {
+  for (j in 2:ncol(X_mat)) {
+    missing <- is.na(X_mat[, j])
+    X_mat[missing, j] <- X_mat[missing, j - 1L]
+  }
+}
+
+X_3 <- data.frame(
+  id = id_col,
+  as.data.frame(X_mat, check.names = FALSE),
+  check.names = FALSE
+)
+names(X_3) <- c("id", as.character(seq_len(K)))
+X_3<-as.data.frame(X_3)#5014
+#第一列为基线x
+write.csv(X_3,file.path(data_dir, "dat_x_1.csv"), row.names=FALSE)
+end.rcode-->
+
+#Part 2 Estimation of time-varying HR
+<!--begin.rcode
+#Part 2 Estimation of time-varying HR
+#######1). Extract the survival time 
+library(readr)
+dat_flw_1<-read.csv(file.path(data_dir, "dat_flw_1.csv"))
+dat_x_1<-read.csv(file.path(data_dir, "dat_x_1.csv"))
+stopifnot(identical(dat_flw_1$id, dat_x_1$id))
+dat_flw<-dat_flw_1[,-1]
+dat_x<-dat_x_1[,-1]
+n_patients <-dim(dat_flw)[1] # The number of samples
+K0 <- dim(dat_flw)[2]
+q <- 1
+set.seed(123)
+x_list <- list()
+x_list[[1]] <- dat_x[,-1]#去掉基线
+names(x_list) <- c("Covariate1")
+C1<-data_sur_extract(dat_flw,x_list,q)#48051
+write.csv(C1,file.path(data_dir, "C_sample.csv"), row.names=FALSE)
+#######2).Estimation of BCMC across 4 transition
+data_sur<-C1
+M<-4
+K<-K0-1
+# dat_x retains all 156 calendar months; do not drop month 1.
+dat_x_var <- as.matrix(dat_x)
+storage.mode(dat_x_var) <- "numeric"
+stopifnot(ncol(dat_x_var) == K + 1L)
+  # Conventional single-record Cox comparator:
+  # data_sur$X is the ART status recorded at the end of the risk interval.
+  # It is treated as fixed over the entire sojourn and does not represent
+  # month-by-month ART changes within that interval.
+  #
+  # The time-varying Cox model below expands each risk interval into
+  # monthly person-period records and uses the observed ART history
+  # for each month. The two models therefore use different exposure coding.
+HR_cox <- beta_of_HR_cox(data_sur, M)
+write.csv(HR_cox, file.path(data_dir, "HR_cox.csv"), row.names=FALSE)
+HR_TV <- beta_of_HR_TV(data_sur, dat_x_var, M, K)
+write.csv(HR_TV, file.path(data_dir, "HR_TV.csv"), row.names=FALSE)
+bcmc_result<-beta_of_bcmc(data_sur,dat_x_var,M,K,s0=2.5,lamstar=0.05,
+                            seed_base=20261010L)
+bcmc_diag_detail <- do.call(rbind, lapply(seq_len(M), function(m) {
+  cols <- ((m - 1L) * 2L + 1L):((m - 1L) * 2L + 2L)
+  z <- bcmc_result$info_all[, cols, drop=FALSE]
+  data.frame(transition=m, parameter=rownames(z), ESS=as.numeric(z[,1]),
+             Rhat=as.numeric(z[,2]), row.names=NULL)
+}))
+bcmc_diag_summary <- do.call(rbind, lapply(seq_len(M), function(m) {
+  z <- bcmc_diag_detail[bcmc_diag_detail$transition == m, , drop=FALSE]
+  data.frame(transition=m, min_ESS=min(z$ESS, na.rm=TRUE),
+             max_Rhat=max(z$Rhat, na.rm=TRUE),
+             pass=all(is.finite(z$ESS)) && all(is.finite(z$Rhat)) &&
+               min(z$ESS, na.rm=TRUE) >= 400 && max(z$Rhat, na.rm=TRUE) <= 1.09)
+}))
+write.csv(bcmc_diag_detail, file.path(data_dir, "bcmc_diagnostics_detail.csv"), row.names=FALSE)
+write.csv(bcmc_diag_summary, file.path(data_dir, "bcmc_diagnostics_summary.csv"), row.names=FALSE)
+if (any(!bcmc_diag_summary$pass)) {
+  warning("BCMC diagnostics failed the prespecified screen (ESS >= 400 and R-hat <= 1.09) for one or more transitions; downstream projections will continue and must be interpreted cautiously.")
+}
+bcmc<-bcmc_result$beta_post_all[1:K,]
+bcmc_posterior <- bcmc_result$bcmc_posterior
+lambda_posterior <- bcmc_result$lambda_posterior
+saveRDS(lambda_posterior, file.path(data_dir, "lambda_posterior.rds"))
+write.csv(bcmc, file.path(data_dir, "bcmc.csv"), row.names=FALSE)
+saveRDS(bcmc_posterior, file.path(data_dir, "bcmc_posterior.rds"))
+#bcmc<- read.csv("~/Desktop/AIDS-2024/re_1/bcmc.csv")[,-1]
+#bcmc_posterior<- readRDS(file.path(data_dir, "bcmc_posterior.rds"))
+bcmc_fit_all<-bcmc_fitting(bcmc,bcmc_posterior,M,K)
+data_all<-list()
+for(m in 1:M){
+  y_cox<-cbind(rep(as.numeric(HR_cox[m,1]),K),rep(as.numeric(HR_cox[m,2]),K),rep(as.numeric(HR_cox[m,3]),K))
+  colnames(y_cox)<-c("cox","cox_lwr","cox_upr")
+  col<-(m-1)*3+1
+  y_tv<-cbind(HR_TV[,col],HR_TV[,col+1],HR_TV[,col+2])
+  colnames(y_tv)<-c("tv","tv_lwr","tv_upr")
+  x<- data.frame(x = 1:K)
+  line<-rep(1,K)
+  data_all[[m]]<-cbind(x,bcmc_fit_all[[m]],y_cox,y_tv,line)
+}
+dat_draw <- as.data.frame(do.call(cbind, data_all))
+write.csv(dat_draw, file.path(data_dir, "HR_ALL_4.csv"), row.names=FALSE)
+run_finished_at <- Sys.time()
+cat("Run finished:", format(run_finished_at, tz="Asia/Shanghai"), "\n")
+sink(type="message")
+sink()
+close(log_con)
+end.rcode-->
+
+<p>figure 1：画图——path 4+数据点<p>
+<!--begin.rcode
+figure_dir <-file.path(data_dir, "figure")
+dat_draw <- read.csv(file.path(data_dir, "HR_ALL_4.csv"))
+bcmc<- read.csv(file.path(data_dir, "bcmc.csv"))
+M<-4
+col<-dim(dat_draw)[2]/M
+dat<-list()
+for(m in 1:M){
+  dat[[m]]<-cbind(dat_draw[,((m-1)*col+1):((m-1)*col+col)],bcmc[,((m-1)*3+1)])
+  colnames(dat[[m]])<-c("x","bcmc","bcmc_lwr","bcmc_upr","cox","cox_lwr","cox_upr","tv","tv_lwr","tv_upr","line","bcmc_point")
+}
+
+
+#figure 1: 
+library(ggplot2)
+library(cowplot)
+dat_1<-dat[[1]]
+cox_label <- paste0("Fre-Cox=", round(dat_1$cox[1], 2))
+figure1_phiv_ahd <- ggplot(dat_1, aes(x=x))+
+   geom_point(aes(y = exp(bcmc_point)), color = "grey", size = 1) +
+#geom_ribbon(aes(ymin = tv_lwr, ymax = tv_upr), fill = "orange" ,alpha = 0.1)+
+  geom_ribbon(aes(ymin =bcmc_lwr , ymax = bcmc_upr),fill="steelblue2", alpha = 0.3) +
+#  geom_ribbon(aes(ymin =cox_lwr , ymax = cox_upr),fill="tomato", alpha = 0.4) +
+# geom_line(aes(y = cox, color = cox_label,linetype=cox_label),linewidth=1)+
+#geom_line(aes(y = tv, color = "TD-Cox",linetype="TD-Cox"),linewidth=0.8)+  
+  geom_line(aes(y = bcmc, color = "BCMC",linetype="BCMC"),linewidth=1) +
+  geom_line(aes(y = line, color = "Critical value",linetype="Critical value"),linewidth=1)+   
+  #scale_linetype_manual(name  ="Methods",labels = c("BCMC","Critical value",cox_label,"TD-Cox"), values = c(1,2,1,1))+
+ #scale_colour_manual(name  ="Methods",labels = c("BCMC","Critical value",cox_label,"TD-Cox"), values = c("steelblue2","black","tomato","orange"))+
+  scale_linetype_manual(name  ="Methods",labels = c("BCMC","Critical value"), values = c(1,2))+
+ scale_colour_manual(name  ="Methods",labels = c("BCMC","Critical value"), values = c("steelblue2","black"))+
+
+  scale_x_continuous(breaks=seq(0, K, 50))+
+  scale_y_continuous(
+    breaks = c(0.4,0.6,0.8,1), 
+    limits = c(0.4, 1.2)  # 设置 y 轴范围（可选）
+  )+
+  theme_bw() +
+  theme_cowplot()+
+  theme(
+        panel.grid = element_blank(),
+  panel.border = element_blank(),
+  axis.line.x.bottom = element_line(color = "black", linewidth = 1.2),
+  axis.line.y.left = element_line(color = "black", linewidth = 1.2),
+  axis.ticks = element_line(color = "black", linewidth = 1.1),
+  axis.text = element_text(color = "black", face = "bold", size = 15),
+  axis.title = element_text(face = "bold", color = "black"),
+        plot.title = element_text(hjust = 0.5)) +     # 标题居中
+  labs(x = "Duration time (Month)", y = "HR", title = "Dynamic HR of PHIV-AHD")
+print(figure1_phiv_ahd)
+ggsave(file.path(figure_dir, "Figure1_direct_PHIV_AHD.pdf"), figure1_phiv_ahd, width=6, height=5, dpi=300)
+
+
+dat_3<-dat[[3]]
+cox_label <- paste0("Fre-Cox=", round(dat_3$cox[1], 2))
+figure1_phiv_death <- ggplot(dat_3, aes(x=x))+
+   geom_point(aes(y = exp(bcmc_point)), color = "grey", size = 1) +
+#geom_ribbon(aes(ymin = tv_lwr, ymax = tv_upr), fill = "orange" ,alpha = 0.1)+
+  geom_ribbon(aes(ymin =bcmc_lwr , ymax = bcmc_upr),fill="palegreen3", alpha = 0.3) +
+  #geom_ribbon(aes(ymin =cox_lwr , ymax = cox_upr),fill="tomato", alpha = 0.4) +
+ #geom_line(aes(y = cox, color = cox_label,linetype=cox_label),linewidth=1)+
+#geom_line(aes(y = tv, color = "TD-Cox",linetype="TD-Cox"),linewidth=0.8)+  
+  geom_line(aes(y = bcmc, color = "BCMC",linetype="BCMC"),linewidth=1) +
+  geom_line(aes(y = line, color = "Critical value",linetype="Critical value"),linewidth=1)+   
+  #scale_linetype_manual(name  ="Methods",labels = c("BCMC","Critical value",cox_label,"TD-Cox"), values = c(1,2,1,1))+
+ #scale_colour_manual(name  ="Methods",labels = c("BCMC","Critical value",cox_label,"TD-Cox"), values = c("palegreen3","black","tomato","orange"))+
+  scale_linetype_manual(name  ="Methods",labels = c("BCMC","Critical value"), values = c(1,2))+
+ scale_colour_manual(name  ="Methods",labels = c("BCMC","Critical value"), values = c("palegreen3","black"))+
+  scale_x_continuous(breaks=seq(0, K, 50))+
+   scale_y_continuous(
+   breaks = c(0.4,0.6,0.8,1), 
+    limits = c(0.4, 1.2)  # 设置 y 轴范围（可选）
+  )+
+  theme_bw() +
+  theme_cowplot()+
+  theme(
+        panel.grid = element_blank(),
+  panel.border = element_blank(),
+  axis.line.x.bottom = element_line(color = "black", linewidth = 1.2),
+  axis.line.y.left = element_line(color = "black", linewidth = 1.2),
+  axis.ticks = element_line(color = "black", linewidth = 1.1),
+  axis.text = element_text(color = "black", face = "bold", size = 15),
+  axis.title = element_text(face = "bold", color = "black"),
+        plot.title = element_text(hjust = 0.5)) +     # 标题居中
+  labs(x = "Duration time (Month)",  y = "HR", title = "Dynamic HR of PHIV-Death")
+print(figure1_phiv_death)
+ggsave(file.path(figure_dir, "Figure1_direct_PHIV_death.pdf"), figure1_phiv_death, width=6, height=5, dpi=300)
+
+
+
+dat_4<-dat[[4]]
+cox_label <- paste0("Fre-Cox=", round(dat_4$cox[1], 2))
+figure1_ahd_death <- ggplot(dat_4, aes(x=x))+
+   geom_point(aes(y = exp(bcmc_point)), color = "grey", size = 1) +
+#geom_ribbon(aes(ymin = tv_lwr, ymax = tv_upr), fill = "orange" ,alpha = 0.1)+
+  #geom_ribbon(aes(ymin =cox_lwr , ymax = cox_upr),fill="tomato", alpha = 0.3) +
+  geom_ribbon(aes(ymin =bcmc_lwr , ymax = bcmc_upr),fill="lightgoldenrod1", alpha = 0.5) +
+ #geom_line(aes(y = cox, color = cox_label,linetype=cox_label),linewidth=1)+
+#geom_line(aes(y = tv, color = "TD-Cox",linetype="TD-Cox"),linewidth=0.8)+  
+  geom_line(aes(y = bcmc, color = "BCMC",linetype="BCMC"),linewidth=1) +
+  geom_line(aes(y = line, color = "Critical value",linetype="Critical value"),linewidth=1)+   
+  #scale_linetype_manual(name  ="Methods",labels = c("BCMC","Critical value",cox_label,"TD-Cox"), values = c(1,2,1,1))+
+ #scale_colour_manual(name  ="Methods",labels = c("BCMC","Critical value",cox_label,"TD-Cox"), values = c("gold1","black","tomato","orange"))+
+  scale_linetype_manual(name  ="Methods",labels = c("BCMC","Critical value"), values = c(1,2))+
+ scale_colour_manual(name  ="Methods",labels = c("BCMC","Critical value"), values = c("gold1","black"))+
+  scale_x_continuous(breaks=seq(0, K, 50))+
+   scale_y_continuous(
+   breaks = c(0.4,0.6,0.8,1), 
+    limits = c(0.4, 1.2)  # 设置 y 轴范围（可选）
+  )+
+  theme_bw() +
+  theme_cowplot()+
+  theme(
+        panel.grid = element_blank(),
+  panel.border = element_blank(),
+  axis.line.x.bottom = element_line(color = "black", linewidth = 1.2),
+  axis.line.y.left = element_line(color = "black", linewidth = 1.2),
+  axis.ticks = element_line(color = "black", linewidth = 1.1),
+  axis.text = element_text(color = "black", face = "bold", size = 15),
+  axis.title = element_text(face = "bold", color = "black"),
+        plot.title = element_text(hjust = 0.5)) +     # 标题居中
+  labs(x = "Duration time (Month)",  y = "HR", title = "Dynamic HR of AHD-Death")
+print(figure1_ahd_death)
+ggsave(file.path(figure_dir, "Figure1_AHD_death.pdf"), figure1_ahd_death, width=6, height=5, dpi=300)
+#The main image in figure1 only retains the bcmc curve. The complete comparison curves of the three methods output by the code are placed in the appendix
+end.rcode-->
+
+#Part 3 Hazard function parameters of control group
+<!--begin.rcode
+run_started_at <- Sys.time()
+run_log_file <- file.path(output_dir, "run_2.log")
+log_con <- file(run_log_file, open="wt")
+sink(log_con, split=TRUE)
+sink(log_con, type="message")
+cat("Run ID:", run_id, "\nInput:", input_dir, "\nOutput:", output_dir,
+    "\nStarted:", format(run_started_at, tz="Asia/Shanghai"), "\n")
+
+dat_flw<-read.csv(file.path(data_dir, "dat_flw_1.csv"))
+dat_flw<-dat_flw[,-1]
+dat_x<-read.csv(file.path(data_dir, "dat_x_1.csv"))
+dat_x<-dat_x[,-1]
+lambda_posterior<- readRDS(file.path(data_dir, "lambda_posterior.rds"))
+n_patients <-dim(dat_flw)[1] # The number of samples
+K0 <- dim(dat_flw)[2]
+M<-4
+K<-K0-1
+dat_x_var <- as.matrix(dat_x)
+storage.mode(dat_x_var) <- "numeric"
+stopifnot(ncol(dat_x_var) == K + 1L)
+K <- ncol(as.matrix(lambda_posterior[[1]]))
+
+transition <- data.frame(
+  from = c("PFS", "PD", "PFS", "PD"),
+  to   = c("PD", "PFS", "Death", "Death")
+)
+
+params_est <- vector("list", 4L)
+lambda_weibull_diagnostics <- vector("list", 4L)
+
+a <- 0:K
+time_mid <- (a[-length(a)] + a[-1L]) / 2
+bin_width <- diff(a)
+
+stopifnot(
+  length(lambda_posterior) == 4L,
+  length(a) == K + 1L,
+  all(diff(a) > 0)
+)
+
+for (m in 1:4) {
+  lambda_draws <- as.matrix(lambda_posterior[[m]])
+  if (ncol(lambda_draws) != K) {
+    stop("转移 ", m, " 的 lambda_posterior 列数与 K 不一致")
+  }
+  
+  storage.mode(lambda_draws) <- "numeric"
+  
+  # 用每个时间点的后验均值作为待拟合的分段风险曲线
+  lambda_curve <- colMeans(lambda_draws, na.rm = TRUE)
+  
+  # 对数拟合要求风险率为正；排除非有限或非正的区间
+  keep <- is.finite(lambda_curve) & lambda_curve > 0 &
+    is.finite(time_mid) & time_mid > 0
+  
+  if (sum(keep) < 3L) {
+    stop(
+      "转移 ", m,
+      " 可用于 Weibull 拟合的正风险区间少于 3 个；",
+      "不宜生成 Weibull params_est。"
+    )
+  }
+  
+  # h0(t) = lambda_weibull * kappa * t^(kappa - 1)
+  # 因此 log(h0(t)) 对 log(t) 为直线，区间宽度作为拟合权重
+  fit <- lm(
+    log(lambda_curve[keep]) ~ log(time_mid[keep]),
+    weights = bin_width[keep]
+  )
+  
+  intercept <- unname(coef(fit)[1])
+  slope <- unname(coef(fit)[2])
+  
+  kappa <- 1 + slope
+  if (!is.finite(kappa) || kappa <= 0) {
+    stop(
+      "转移 ", m, " 拟合得到 kappa <= 0，",
+      "该后验风险曲线不能用有效 Weibull 风险函数表示。"
+    )
+  }
+  
+  # log(lambda_curve) 截距 = log(lambda_weibull * kappa)
+  lambda_weibull <- exp(intercept) / kappa
+  
+  # 保持原 params_est 格式：
+  # c(from, to, kappa, lambda, transition_id)
+  params_est[[m]] <- c(
+    transition$from[m],
+    transition$to[m],
+    kappa,
+    lambda_weibull,
+    m
+  )
+  
+  fitted_hazard <- lambda_weibull * kappa * time_mid^(kappa - 1)
+  
+  lambda_weibull_diagnostics[[m]] <- data.frame(
+    transition = m,
+    n_intervals_used = sum(keep),
+    kappa = kappa,
+    lambda = lambda_weibull,
+    weighted_log_R2 = summary(fit)$r.squared,
+    weighted_log_RMSE = sqrt(
+      weighted.mean(
+        (log(lambda_curve[keep]) - log(fitted_hazard[keep]))^2,
+        w = bin_width[keep]
+      )
+    )
+  )
+}
+
+lambda_weibull_diagnostics <- do.call(rbind, lambda_weibull_diagnostics)
+lambda_weibull_diagnostics 
+
+write.csv(lambda_weibull_diagnostics, file.path(data_dir, "lambda_weibull_diagnostics.csv"), row.names=FALSE)
+saveRDS(params_est, file.path(data_dir, "params_est.rds"))
+
+end.rcode-->
+
+#Part 4 Generate Digital twin and calculate survival outcome
+<!--begin.rcode
+# Part 4: each cycle simulates one cohort and extracts all three transitions.
+# Existing result object names and their output layouts are retained.
+HR_4<- read.csv(file.path(data_dir, "HR_ALL_4.csv"))
+M<-4
+col<-dim(HR_4)[2]/M
+beta_bcmc<-t(log(HR_4[,c(col*c(0:(M-1))+2)]))
+n_patients <-dim(dat_flw)[1] 
+K0 <- dim(dat_flw)[2]
+M<-4
+K<-K0-1
+# C1$ID identifies the patient; C1$K is the calendar month at the end
+# of the risk interval and C1$y is its sojourn duration.
+params_est<- readRDS(file.path(data_dir, "params_est.rds"))
+
+sit<-apply(dat_flw,1,function(x){min(which(is.na(x)==FALSE))})
+first<-c()
+for(i in 1:length(sit)){
+  first[i]<-dat_flw[i,sit[i]]
+}
+p1<-(table(first)/length(sit))[1]
+
+#Part 4 Analysis data
+beta_list<- list()
+beta_list[[1]] <- beta_bcmc
+names(beta_list) <- c("Covariate1")
+
+n_sim<-500
+x_list_control <- list()
+x_list_control[[1]] <- matrix(0, nrow = n_sim, ncol = K)
+q<-1
+
+
+main_projection_seed <- 20261011L
+set.seed(main_projection_seed)
+
+library(foreach)
+library(iterators)
+library(parallel)
+library(doParallel)
+library(survival)
+library(data.table)
+
+#1) Control group
+#install.packages("doRNG")
+job::job({
+n_workers <- max(1, parallel::detectCores() - 1)
+cl <- parallel::makeCluster(n_workers)
+on.exit(parallel::stopCluster(cl), add = TRUE)
+doParallel::registerDoParallel(cl)
+library(doRNG)
+doRNG::registerDoRNG(main_projection_seed)
+
+n_sim<-500
+n_cycle<-100
+sur_0 <- list()
+sur_med_0 <- list()
+sur_p_med_all_0 <- list()
+x_list <- x_list_control
+names(x_list) <- c("Covariate1")
+mc_summary_rows_control <- list()
+
+cycle_result <- foreach(
+  cycle = seq_len(n_cycle),
+  .combine = rbind,
+  .export = c(
+    "sim_one_patient", "sample_tran_time", "sur_traj","add_mc_summary","safe_t_summary"),
+  .packages = c("survival", "dplyr")
+) %dopar% {
+  # Simulate one cohort for this cycle, then extract all three transitions.
+  data <- sim_kk_tran(beta_list, x_list, K, n_sim, q, p1,params_est)
+
+  C1 <- data_sur_extract_no_foreach(data, x_list, q)
+  C_1 <- C1[which((C1$m == 1) | (C1$m == 4) | (C1$m == 5)), ]
+  C_1$m[which(C_1$m == 5)] <- 2
+  C_1$m[which(C_1$m == 4)] <- 3
+ table(C_1$m)
+  cycle_result_m <- vector("list", 3L)
+  for (m in 1:3) {
+    data_sur <- C_1[which(C_1$m == m), c(2, 4)]
+    weibull_fit <- survreg(
+      Surv(y, sigema) ~ 1,
+      data = data_sur,
+      dist = "weibull"
+    )
+    scale <- exp(weibull_fit$coefficients)
+    shape <- 1 / weibull_fit$scale
+    t <- 1:K
+    surv_prob <- exp(-(t / scale)^shape)
+
+    fit <- survfit(Surv(y, sigema) ~ 1, data = data_sur)
+    median_survival <- unname(summary(fit)$table["median"])
+
+    cycle_result_m[[m]] <- c(surv_prob, median_survival)
+  }
+
+  unlist(cycle_result_m, use.names = FALSE)
+}
+cycle_result <- as.matrix(cycle_result)
+for (m in 1:3) {
+  cols <- ((m - 1L) * (K + 1L) + 1L):(m * (K + 1L))
+  cycle_result_m <- cycle_result[, cols, drop = FALSE]
+
+  surv_p_0 <- cycle_result_m[, seq_len(K), drop = FALSE]
+  surv_p_med_0 <- cycle_result_m[, K + 1L]
+  for (j in seq_len(K)) {
+    mc_summary_rows_control <- add_mc_summary(mc_summary_rows_control,"survival", m, "control", j, surv_p_0[, j])
+  }
+  mc_summary_rows_control <- add_mc_summary(mc_summary_rows_control,"median_survival", m, "control", NA_integer_, surv_p_med_0)
+  summary_by_time <- vapply(
+    seq_len(ncol(surv_p_0)),
+    function(j) safe_t_summary(surv_p_0[, j]),
+    numeric(3)
+  )
+  sur_95_0 <- t(summary_by_time)
+  sur_med_95_0 <- safe_t_summary(surv_p_med_0)
+  sur_0[[m]] <- sur_95_0
+  sur_med_0[[m]] <- sur_med_95_0
+  sur_p_med_all_0[[m]] <- surv_p_med_0
+}
+},title=paste0("job_sur_0"))
+
+#treatment group
+#2) Median survival time at fixed ART initiation times (0.5, 1, 2, 5 years)
+job::job({
+#n_workers <- max(1, parallel::detectCores() - 1)
+n_workers <-20
+cl <- parallel::makeCluster(n_workers)
+on.exit(parallel::stopCluster(cl), add = TRUE)
+doParallel::registerDoParallel(cl)
+library(doRNG)
+doRNG::registerDoRNG(main_projection_seed)
+n_sim<-500
+n_cycle<-100
+sur_4 <- list()
+sur_med_4 <- list()
+t_p_4 <- list()
+year <- c(6, 12, 24, 60)
+mc_summary_rows_year <- list()
+
+# Accumulators preserve the original per-transition output layout.
+sur_95_by_m <- lapply(1:3, function(m) c(0))
+sur_med_95_by_m <- lapply(1:3, function(m) c(0))
+t_p_by_m <- lapply(1:3, function(m) c(0))
+
+for (kk in year) {
+  x_list <- x_list_control
+  if (kk <= K) {
+    x_list[[1]][, kk:K] <- 1
+  }
+  names(x_list) <- c("Covariate1")
+
+  cycle_result <- foreach(
+    cycle = seq_len(n_cycle),
+    .combine = rbind,
+    .export = c(
+    "sim_one_patient", "sample_tran_time", "sur_traj","add_mc_summary","safe_t_test","safe_t_summary"),
+    .packages = c("survival", "dplyr")
+  ) %dopar% {
+    # One simulated cohort per cycle and ART start time.
+    data <- sim_kk_tran(beta_list, x_list, K, n_sim, q, p1,params_est)
+
+    q <- 1
+    C1 <- data_sur_extract_no_foreach(data, x_list, q)
+    C_1 <- C1[which((C1$m == 1) | (C1$m == 4) | (C1$m == 5)), ]
+    C_1$m[which(C_1$m == 5)] <- 2
+    C_1$m[which(C_1$m == 4)] <- 3
+
+    cycle_result_m <- vector("list", 3L)
+    for (m in 1:3) {
+      data_sur <- C_1[which(C_1$m == m), c(2, 4)]
+
+      weibull_fit <- survreg(
+        Surv(y, sigema) ~ 1,
+        data = data_sur,
+        dist = "weibull"
+      )
+      scale <- exp(weibull_fit$coefficients)
+      shape <- 1 / weibull_fit$scale
+      t <- 1:K
+      surv_prob <- exp(-(t / scale)^shape)
+
+      fit <- survfit(Surv(y, sigema) ~ 1, data = data_sur)
+      median_survival <- unname(summary(fit)$table["median"])
+      cycle_result_m[[m]] <- c(surv_prob, median_survival)
+    }
+
+    unlist(cycle_result_m, use.names = FALSE)
+  }
+  cycle_result <- as.matrix(cycle_result)
+
+  for (m in 1:3) {
+    cols <- ((m - 1L) * (K + 1L) + 1L):(m * (K + 1L))
+    cycle_result_m <- cycle_result[, cols, drop = FALSE]
+
+    surv_p <- cycle_result_m[, seq_len(K), drop = FALSE]
+    surv_p_med <- cycle_result_m[, K + 1L]
+    for (j in seq_len(K)) {
+      mc_summary_rows_year <- add_mc_summary(mc_summary_rows_year,"survival", m, paste0("ART_start_", kk), j, surv_p[, j])
+    }
+    mc_summary_rows_year <- add_mc_summary(mc_summary_rows_year,"median_survival", m,paste0("ART_start_", kk),NA_integer_, surv_p_med)
+
+    summary_by_time <- vapply(
+      seq_len(ncol(surv_p)),
+      function(j) safe_t_summary(surv_p[, j]),
+      numeric(3)
+    )
+    sur_95_by_m[[m]] <- cbind(sur_95_by_m[[m]], t(summary_by_time))
+
+    summary_by_time_med <- safe_t_summary(surv_p_med)
+    sur_med_95_by_m[[m]] <- rbind(sur_med_95_by_m[[m]], t(summary_by_time_med)
+    )
+
+    control_mst <- sur_p_med_all_0[[m]]
+    test_result <- safe_t_test(surv_p_med, control_mst)
+    t_p_by_m[[m]] <- rbind(t_p_by_m[[m]],test_result)
+  }
+}
+
+for (m in 1:3) {
+  sur_4[[m]] <- sur_95_by_m[[m]][, -1, drop = FALSE]
+  sur_med_4[[m]] <- sur_med_95_by_m[[m]][-1, , drop = FALSE]
+  t_p_4[[m]] <- t_p_by_m[[m]][-1, , drop = FALSE]
+}
+},title=paste0("job_sur_4"))
+
+
+#3) ART initiation after 5 years (mean over 6, 8, 10, and 12 years)
+#The 5+ years estimates summarize the pooled simulation results from ART initiation at 72, 96, 120, and 144 months; the displayed interval reflects variation across both cycles and initiation delays.
+job::job({
+#n_workers <- max(1, parallel::detectCores() - 1)
+  n_workers <-20
+cl <- parallel::makeCluster(n_workers)
+on.exit(parallel::stopCluster(cl), add = TRUE)
+doParallel::registerDoParallel(cl)
+library(doRNG)
+doRNG::registerDoRNG(main_projection_seed)
+
+n_sim<-500
+n_cycle<-100
+ge5_months <- c(72, 96, 120, 144)
+sur_5 <- list()
+sur_med_5 <- list()
+t_p_5 <- list()
+mc_summary_rows_ge5 <- list()
+
+surv_sum <- lapply(1:3, function(m) matrix(0, nrow = n_cycle, ncol = K))
+surv_count <- lapply(1:3, function(m) matrix(0L, nrow = n_cycle, ncol = K))
+mst_sum <- lapply(1:3, function(m) rep(0, n_cycle))
+mst_count <- lapply(1:3, function(m) rep(0L, n_cycle))
+
+for (kk in ge5_months) {
+  if (kk > K) next
+
+  x_list <- x_list_control
+  x_list[[1]][, kk:K] <- 1
+  names(x_list) <- c("Covariate1")
+
+  cycle_result <- foreach(
+    cycle = seq_len(n_cycle),
+    .combine = rbind,
+    .export = c(
+    "sim_one_patient", "sample_tran_time", "sur_traj","add_mc_summary","safe_t_test","safe_t_summary"),
+    .packages = c("survival", "dplyr")
+  ) %dopar% {
+    # One simulated cohort per cycle and ART start time.
+    data <- sim_kk_tran(beta_list, x_list, K, n_sim, q, p1,params_est)
+
+    q <- 1
+    C1 <- data_sur_extract_no_foreach(data, x_list, q)
+    C_1 <- C1[which((C1$m == 1) | (C1$m == 4) | (C1$m == 5)), ]
+    C_1$m[which(C_1$m == 5)] <- 2
+    C_1$m[which(C_1$m == 4)] <- 3
+
+    cycle_result_m <- vector("list", 3L)
+    for (m in 1:3) {
+      data_sur <- C_1[which(C_1$m == m), c(2, 4)]
+
+      weibull_fit <- survreg(
+        Surv(y, sigema) ~ 1,
+        data = data_sur,
+        dist = "weibull"
+      )
+      scale <- exp(weibull_fit$coefficients)
+      shape <- 1 / weibull_fit$scale
+      t <- 1:K
+      surv_prob <- exp(-(t / scale)^shape)
+
+      fit <- survfit(Surv(y, sigema) ~ 1, data = data_sur)
+      median_survival <- unname(summary(fit)$table["median"])
+      cycle_result_m[[m]] <- c(surv_prob, median_survival)
+    }
+
+    unlist(cycle_result_m, use.names = FALSE)
+  }
+  cycle_result <- as.matrix(cycle_result)
+
+  for (m in 1:3) {
+    cols <- ((m - 1L) * (K + 1L) + 1L):(m * (K + 1L))
+    cycle_result_m <- cycle_result[, cols, drop = FALSE]
+
+    surv_p <- cycle_result_m[, seq_len(K), drop = FALSE]
+    surv_p_med <- cycle_result_m[, K + 1L]
+
+    valid_surv <- is.finite(surv_p)
+    surv_sum[[m]][valid_surv] <- surv_sum[[m]][valid_surv] + surv_p[valid_surv]
+    surv_count[[m]][valid_surv] <- surv_count[[m]][valid_surv] + 1L
+
+    valid_mst <- is.finite(surv_p_med)
+    mst_sum[[m]][valid_mst] <- mst_sum[[m]][valid_mst] + surv_p_med[valid_mst]
+    mst_count[[m]][valid_mst] <- mst_count[[m]][valid_mst] + 1L
+  }
+}
+
+for (m in 1:3) {
+  control_mst <- sur_p_med_all_0[[m]]
+
+  surv_p_ge5 <- surv_sum[[m]] / surv_count[[m]]
+  surv_p_ge5[surv_count[[m]] == 0] <- NA_real_
+
+  surv_p_med_ge5 <- mst_sum[[m]] / mst_count[[m]]
+  surv_p_med_ge5[mst_count[[m]] == 0] <- NA_real_
+
+  for (j in seq_len(K)) {
+    mc_summary_rows_ge5 <- add_mc_summary(
+  mc_summary_rows_ge5,
+  "survival", m, "ART_start_ge_72_months", j, surv_p_ge5[, j]
+)
+  }
+  mc_summary_rows_ge5 <- add_mc_summary(
+  mc_summary_rows_ge5,
+  "median_survival", m, "ART_start_ge_72_months",
+  NA_integer_, surv_p_med_ge5
+)
+
+  summary_by_time <- vapply(
+    seq_len(ncol(surv_p_ge5)),
+    function(j) safe_t_summary(surv_p_ge5[, j]),
+    numeric(3)
+  )
+  sur_95_5 <- t(summary_by_time)
+  sur_med_95_5 <- safe_t_summary(surv_p_med_ge5)
+
+  t_p_1 <- safe_t_test(surv_p_med_ge5, control_mst)
+
+  sur_5[[m]] <- sur_95_5
+  sur_med_5[[m]] <- sur_med_95_5
+  t_p_5[[m]] <- t_p_1
+}
+},title=paste0("job_sur_5"))
+
+sur <- list()
+sur_med <- list()
+t_p <- list()
+for (m in 1:3) {
+  sur[[m]] <- cbind(sur_0[[m]], sur_4[[m]], sur_5[[m]])
+  sur_med[[m]] <- rbind(sur_med_0[[m]], sur_med_4[[m]], sur_med_5[[m]])
+  raw_p_family <- c(t_p_4[[m]][, 2], t_p_5[[m]][2])
+  holm_p_family <- p.adjust(raw_p_family, method = "holm")
+  t_p[[m]] <- cbind(rbind(t_p_4[[m]], t_p_5[[m]]), holm_p_family)
+}
+
+write.csv(sur,file.path(data_dir, "figure2_sur.csv"), row.names=FALSE)
+write.csv(sur_med,file.path(data_dir, "figure2_sur_med.csv"), row.names=FALSE)
+# Internal Monte Carlo diagnostics only; p values are conditional on fixed fitted parameters.
+write.csv(t_p,file.path(data_dir, "figure2_t_p.csv"), row.names=FALSE)
+
+#4) Extract all median survival times
+job::job({
+n_workers <- max(1, parallel::detectCores() - 1)
+cl <- parallel::makeCluster(n_workers)
+on.exit(parallel::stopCluster(cl), add = TRUE)
+doParallel::registerDoParallel(cl)
+library(doRNG)
+doRNG::registerDoRNG(main_projection_seed)
+
+n_sim<-500
+n_cycle<-100
+med_all <- list()
+med_all_95 <- vector("list", 3L)
+med_all_cycle<- vector("list", 3L)
+sim_data_by_kk <- vector("list", K0)
+names(sim_data_by_kk) <- paste0("kk_", seq_len(K0))
+mc_summary_rows_all <- list()
+for (m in 1:3) {
+  med_all_95[[m]] <- c(0)
+  med_all_cycle[[m]]<-(0)
+}
+
+for (kk in 1:K0) { # 1:K
+  surv_p_med <- c(NA)
+  x_list <- x_list_control
+
+  if (kk <= K) {
+    x_list[[1]][, kk:K] <- 1
+  }
+  names(x_list) <- c("Covariate1")
+
+  # 每个 cycle 模拟一次 cohort，并从同一 cohort 提取 m=1、2、3
+  cycle_result <- foreach(
+    cycle = seq_len(n_cycle),
+    .export = c(
+    "sim_one_patient", "sample_tran_time", "sur_traj","add_mc_summary","safe_t_summary"),
+    .packages = c("survival", "dplyr")
+  ) %dopar% {
+    # One simulated cohort per cycle and ART start time.
+    simulated_data <- sim_kk_tran(beta_list, x_list, K, n_sim, q, p1,params_est)
+    
+    #2). Extract survival data
+    q <- 1
+    C1 <- data_sur_extract_no_foreach(simulated_data, x_list, q)
+    C_1 <- C1[which((C1$m == 1) | (C1$m == 4) | (C1$m == 5)), ]
+    C_1$m[which(C_1$m == 5)] <- 2
+    C_1$m[which(C_1$m == 4)] <- 3
+
+    #3). Fit Kaplan-Meier medians for all three transitions
+    surv_p_med_cycle <- rep(NA_real_, 3L)
+
+    for (m in 1:3) {
+      data_sur <- C_1[which(C_1$m == m), c(2, 4)]
+      fit <- survfit(Surv(y, sigema) ~ 1, data = data_sur)
+      surv_p_med_cycle[m] <- unname(summary(fit)$table["median"])
+    }
+
+    list(data = simulated_data,median = surv_p_med_cycle)
+  }
+
+  sim_data_by_kk[[kk]] <- lapply(cycle_result, `[[`, "data")
+
+  # 整理中位生存时间，行对应 cycle，列对应转移 m=1、2、3
+  cycle_medians <- do.call(rbind,lapply(cycle_result, `[[`, "median"))
+  colnames(cycle_medians) <- paste0("m", 1:3)
+
+  for (m in 1:3) {
+    surv_p_med <- cycle_medians[, m]
+
+  mc_summary_rows_all <- add_mc_summary(mc_summary_rows_all,"median_survival", m, paste0("ART_start_", kk),NA_integer_, surv_p_med)
+
+    med_all_95[[m]] <- rbind(med_all_95[[m]],safe_t_summary(surv_p_med))
+    med_all_cycle[[m]]<-cbind(med_all_cycle[[m]],surv_p_med)
+  }
+}
+
+for (m in 1:3) {
+  med_all[[m]] <- med_all_95[[m]][-1, ]
+  med_all_cycle[[m]]<- med_all_cycle[[m]][,-1 ]
+}
+},title=paste0("job_sur_all"))
+
+write.csv(med_all,file.path(data_dir, "figure4_med_all.csv"), row.names=FALSE)
+saveRDS(med_all_cycle, file.path(data_dir, "figure4_med_all_cycle.rds"))
+saveRDS(sim_data_by_kk, file.path(data_dir, "figure4_sim_data_by_kk.rds"))
+
+#5) Turning interval based on the med_all_cycle
+#基于med_all_cycle，计算turning interval
+job::job({
+turning_interval <- lapply(seq_along(med_all_cycle), function(m) {
+  cycle_data_art <- as.matrix(med_all_cycle[[m]])[
+    , seq_len(K), drop = FALSE
+  ]
+  analyze_med_all_cycle(cycle_data = cycle_data_art,min_seg = 6L,max_transition = 24L,coarse_step = 4L)
+})
+},title=paste0("job_turning_interval"))
+# 查看每条路径的中心转折区间和起止点不确定范围
+for (m in seq_along(turning_interval)) {
+  cat("\nPath", m, "\n")
+  print(turning_interval[[m]]$central_interval)
+  print(turning_interval[[m]]$uncertainty)
+}
+saveRDS(turning_interval, file.path(data_dir, "figure4_turning_interval.rds"))
+
+#6) MC结果
+mc_summary_rows <- c(mc_summary_rows_control,mc_summary_rows_year,mc_summary_rows_ge5,mc_summary_rows_all)
+
+mc_summary_table <- if (length(mc_summary_rows)) {do.call(rbind, mc_summary_rows)
+} else {data.frame(metric = character(),transition = integer(),scenario = character(),month = integer(),n_cycle = integer(),mean = numeric(),mc_sd = numeric(),mc_se = numeric(),conditional_mc_lwr = numeric(),conditional_mc_upr = numeric())
+}
+
+rownames(mc_summary_table) <- NULL
+write.csv(mc_summary_table, file.path(data_dir, "mc_summary_table.csv"), row.names=FALSE)
+
+#7) 特定时间状态占比曲线
+sim_data_by_kk<-readRDS(file.path(data_dir, "figure4_sim_data_by_kk.rds"))
+state_labels <- c("PHIV", "AHD", "Death")
+scenario_indices <- list("Control" = K0, "0.5 year" = 6L, "2 years" = 24L, "5 years" = 60L, "5+ years" = c(72L, 96L, 120L, 144L))
+
+# 索引清理
+scenario_indices <- lapply(scenario_indices, function(idx) idx[idx >= 1L & idx <= length(sim_data_by_kk)])
+scenario_indices <- scenario_indices[lengths(scenario_indices) > 0L]
+
+occupancy_long <- list()
+
+for (scenario in names(scenario_indices)) {
+  kk_values <- scenario_indices[[scenario]]
+  scenario_cohorts <- lapply(kk_values, function(kk) sim_data_by_kk[[kk]])
+  
+  first_cohort <- as.matrix(scenario_cohorts[[1]][[1]])
+  n_months <- ncol(first_cohort)
+  month_values <- 0:(n_months - 1L)
+  
+  for (state_code in 1:3) {
+    # 将当前情景下所有 kk 的所有 cycle 组合为一个矩阵 (n_months x N_cycles)
+    all_cycle_occ <- list()
+    
+    for (i in seq_along(scenario_cohorts)) {
+      cycle_cohorts <- scenario_cohorts[[i]]
+      
+      occ_by_cycle <- vapply(cycle_cohorts, function(z) {
+        z <- as.matrix(z)
+        if (ncol(z) != n_months) {
+          stop("不同 cycle 的模拟数据时间列数不一致。")
+        }
+        colMeans(z == state_code, na.rm = TRUE)
+      }, numeric(n_months))
+      
+      all_cycle_occ[[i]] <- occ_by_cycle
+    }
+    
+    occ_matrix <- do.call(cbind, all_cycle_occ)
+    N_sims <- ncol(occ_matrix)
+    
+    # 计算均值、标准差和 95% CI
+    occ_mean <- rowMeans(occ_matrix, na.rm = TRUE)
+    occ_sd   <- apply(occ_matrix, 1, sd, na.rm = TRUE)
+    occ_se   <- occ_sd / sqrt(N_sims)
+    
+    # 限制在 0 到 1 的合理范围内
+    ci_lower <- pmax(0, occ_mean - 1.96 * occ_se)
+    ci_upper <- pmin(1, occ_mean + 1.96 * occ_se)
+    
+    occupancy_long[[length(occupancy_long) + 1L]] <- data.frame(
+      state_code = state_code,
+      state = state_labels[state_code],
+      scenario = scenario,
+      month = month_values,
+      occupancy = as.numeric(occ_mean),
+      lower = as.numeric(ci_lower),
+      upper = as.numeric(ci_upper)
+    )
+  }
+}
+
+occupancy_long <- do.call(rbind, occupancy_long)
+write.csv(occupancy_long, file.path(data_dir, "figure3_state_occupancy_with_ci.csv"), row.names=FALSE)
+
+# 检验每个情景、每个时间点三种状态占比之和是否为 1
+occupancy_sum_check <- aggregate(
+  occupancy ~ scenario + month,
+  data = occupancy_long,
+  FUN = function(x) base::sum(x, na.rm = TRUE)
+)
+occupancy_sum_check$deviation_from_1 <-occupancy_sum_check$occupancy - 1
+tolerance <- 1e-8
+occupancy_sum_check$passes <-abs(occupancy_sum_check$deviation_from_1) <= tolerance
+# 若需要未通过时立即报错
+if (any(!occupancy_sum_check$passes)) {
+  stop("occupancy_long 中至少有一个情景/时间点的三种状态占比之和不等于 1。")
+}
+
+#8) 桑葚图
+group_index <- c(
+  `0.5year` = 6L
+  ,`2year` = 24L
+  ,`5year` = 60L
+)
+
+# 状态列：基线、2、4、6、8、10 年
+# 矩阵第1列是0月，因此列号 = 月份 + 1
+state_cols <- c(
+  baseline = 1L,  
+  year1    = 13L, 
+  year4    = 49L,
+  year8    = 97L,
+  year12    = 145L
+)
+
+# 提取四组所有cycle的完整156列数据，并增加group列
+group_data <- lapply(names(group_index), function(group_name) {
+  kk <- group_index[[group_name]]
+  cycles <- sim_data_by_kk[[kk]]
+  
+  if (length(cycles) != 100L) {
+    stop(group_name, " 不是100个cycle；实际为 ", length(cycles))
+  }
+  
+  do.call(rbind, lapply(cycles, function(z) {
+    z <- as.matrix(z)
+    
+    if (!identical(dim(z), c(500L, 156L))) {
+      stop(
+        group_name, " 中某个cycle的维度不是500×156；实际为 ",
+        paste(dim(z), collapse = "×")
+      )
+    }
+    
+    z <- as.data.frame(z)
+    names(z) <- paste0("month_", 1:156)
+    z$group <- group_name
+    z
+  }))
+})
+
+# 合并为 200000 × 157 数据集：156个时间点 + group
+sim_data_4groups <- do.call(rbind, group_data)
+rownames(sim_data_4groups) <- NULL
+
+# 从完整数据中提取六个时间点，形成频数表
+state_data <- sim_data_4groups[
+  ,
+  c(paste0("month_", state_cols), "group"),
+  drop = FALSE
+]
+
+# 改为清晰的列名
+names(state_data) <- c(names(state_cols), "group")
+
+# 按组别和六个时间点的状态组合统计人数
+frequency_table <- as.data.frame(
+  dplyr::count(
+    state_data,
+    group,
+    baseline,
+    year1,
+    year4,
+    year8,
+    year12,
+    name = "n"
+  )
+)
+
+# 列顺序：group、六个时间点状态、该组合人数，共8列
+frequency_table <- frequency_table[
+  ,
+  c("group", "baseline", "year1","year4","year8","year12", "n")
+]
+
+write.csv(frequency_table,file.path(data_dir, "figure3_frequency_table.csv"),row.names=FALSE)
+
+run_finished_at <- Sys.time()
+cat("Run finished:", format(run_finished_at, tz="Asia/Shanghai"), "\n")
+sink(type="message")
+sink()
+close(log_con)
+
+end.rcode-->
+
+table_1
+<!--begin.rcode
+figure2_sur_med0 <- read.csv(file.path(data_dir, "figure2_sur_med.csv"))
+col<-dim(figure2_sur_med0)[2]/3
+figure2_sur_med<-list()
+for(m in 1:3){
+  figure2_sur_med[[m]]<-figure2_sur_med0[,((m-1)*col+1):((m-1)*col+col)]
+}
+figure4_med_all_cycle<- readRDS(file.path(data_dir, "figure4_med_all_cycle.rds"))
+turning_interval<- readRDS(file.path(data_dir, "figure4_turning_interval.rds"))
+#1)hr的最小值和对应时
+  hr_min_ya <- apply(beta_list[[1]], 1, function(x) {
+      min_val <- min(x, na.rm = TRUE)
+      sprintf("%.2f",exp(min_val))
+    })
+  hr_time_ya <- apply(beta_list[[1]], 1, function(x) {
+      col_idx <- which.min(x)
+    })
+    
+hr_ya<-cbind(hr_min_ya,hr_time_ya)[c(1,3,4),]
+#2)各启动组对应的中位生存时间和置信区间
+    med_6_ya <- do.call(rbind, lapply(figure2_sur_med, function(x) {
+      df <- as.data.frame(x)
+      str_vec <- sprintf("%.2f (%.2f–%.2f)",df[, 1],df[, 2],df[, 3])
+      matrix(str_vec, nrow = 1)
+    }))
+    colnames(med_6_ya)<-c("Control","0.5","1","2","5","5+")
+#3）
+raw_list <- figure4_med_all_cycle
+med_all_ya <- lapply(raw_list, function(mat) {
+  if (nrow(mat) == 1) {
+    res_mat <- rbind(mean = as.numeric(mat[1, ]), 
+                     lwr  = as.numeric(mat[1, ]), 
+                     upr  = as.numeric(mat[1, ]))
+  } else {
+    res_mat <- apply(mat, 2, function(x) {
+      safe_t_summary(x)
+    })
+  }
+  res_df <- as.data.frame(t(res_mat))
+  colnames(res_df) <- c("mean", "lwr", "upr")
+  return(res_df)
+})
+names(med_all_ya) <- names(raw_list)
+    #4)计算得到的turning interval和置信区间
+     transitions <- 1:3
+    names(turning_interval) <- paste0("transition_", transitions)
+    turning_points <- do.call(rbind, lapply(transitions, function(tr) {
+    ans <- turning_interval[[tr]]
+    u <- ans$uncertainty
+    
+    data.frame(
+      transition = tr,
+      central_start_month = unname(ans$central_interval["start_month"]),
+      central_end_month = unname(ans$central_interval["end_month"]),
+      median_start_month = u$cycle_median[u$boundary == "Start"],
+      start_lower_95 = u$lower_95[u$boundary == "Start"],
+      start_upper_95 = u$upper_95[u$boundary == "Start"],
+      median_end_month = u$cycle_median[u$boundary == "End"],
+      end_lower_95 = u$lower_95[u$boundary == "End"],
+      end_upper_95 = u$upper_95[u$boundary == "End"],
+      n_cycle_used = ans$n_cycle_used,
+      n_cycle_total = ans$n_cycle_total,
+      method = "coarse-to-fine constrained three-segment piecewise-linear fit",
+      min_segment_months = 6L,
+      max_transition_months = 24L
+    )
+  }))
+    turning_tab<-turning_points[,c(4:9)]
+    turning_start_ya<-sprintf("%.2f (%.2f–%.2f)",turning_tab$median_start_month,turning_tab$start_lower_95,turning_tab$start_upper_95)
+    turning_end_ya<-sprintf("%.2f (%.2f–%.2f)",turning_tab$median_end_month,turning_tab$end_lower_95,turning_tab$end_upper_95)
+    turning_ya<-cbind(turning_start_ya,turning_end_ya)
+    #5)turning interval前后两端的中位生存时间的平均值
+    boundaries<-turning_tab[,c(1,4)]
+    MST_mean <- matrix(NA_real_, nrow = 3, ncol = 2)
+    #icer<- matrix(NA_real_, nrow = 3, ncol = 2)
+    colnames(MST_mean) <- c("mean_mst_start_phase", "mean_mst_nd_phase")
+    #colnames(icer) <- c("icer_start_phase", "icer_nd_phase")
+    for (i in 1:3) {
+      start_point <- boundaries[i, 1]  
+      end_point <- boundaries[i, 2]   
+      mean_vals <- med_all_ya[[i]]$mean
+      mean_start <- mean(mean_vals[1:start_point], na.rm = TRUE)
+      mean_end <- mean(mean_vals[end_point:(length(mean_vals)-1)], na.rm = TRUE)
+      MST_mean[i, 1] <- mean_start
+      MST_mean[i, 2] <- mean_end
+      #icer_1<-(start_point-1)/abs(mean_vals[1]-mean_vals[start_point])
+      #icer_2<-(155-end_point)/abs(mean_vals[155]-mean_vals[end_point])
+      #icer[i, 1] <- icer_1
+      #icer[i, 2] <- icer_2
+    }
+    MST_mean_ya <- as.data.frame(MST_mean)
+    #icer_ya <- as.data.frame(icer)
+    
+    
+table1<-cbind(p1,unname(hr_ya),med_6_ya,turning_ya,MST_mean_ya)#,icer)
+write.csv(table1,file.path(data_dir, "table_1.csv"))
+end.rcode-->
+
+figure 2_1-固定时间对应生存曲线
+<!--begin.rcode
+library(readr)
+mc_summary_table<- read.csv(file.path(data_dir, "mc_summary_table.csv"))
+figure2_sur_2 <- read.csv(file.path(data_dir, "figure2_sur.csv"))
+col<-dim(figure2_sur_2)[2]/3
+sur<-list()
+for(m in 1:3){
+  sur[[m]]<-figure2_sur_2[,((m-1)*col+1):((m-1)*col+col)]
+}
+
+#fig_2 x_row
+row<-1:60
+sur_figure<-list()
+for(m in 1:3){
+a <- NULL
+for(or in 1:6){
+  sur_1<-sur[[m]][row,((or-1)*3+1):((or-1)*3+3)]
+  colnames(sur_1)<-c("mean","lwr","upr")
+  a<-rbind(a,sur_1)
+}
+  sur_figure[[m]]<-a
+}
+
+for(m in 1:3){
+lim<-c(0.2,0.4,0.1)
+title<-c("Survival curves (PHIV-AHD)", "Survival curves (PHIV-Death)", "Survival curves (AHD-Death)")
+fig_1<-as.data.frame(cbind(rep(c("Control","0.5 year","1 year","2 years","5 years","5+ years"),each=length(row)),rep(row,6),sur_figure[[m]]))
+colnames(fig_1)<-c("group","x","mean","lwr","upr")
+fig_1[,2:5]<-apply(fig_1[,2:5],2,function(x){as.numeric(x)})
+group_order <- c("Control", "0.5 year", "1 year", "2 years", "5 years", "5+ years")
+fig_1$group <- factor(fig_1$group, levels = group_order)
+print(fig_1$mean[which(fig_1$group=="0.5 year")[24]]-fig_1$mean[which(fig_1$group=="5 years")[24]])
+print(fig_1$mean[which(fig_1$group=="0.5 year")[60]]-fig_1$mean[which(fig_1$group=="5 years")[60]])
+#library(ggplot2)
+#library(cowplot)
+  fill_values <- if (m == 1) {
+    c("Control" = "black", "0.5 year" = "skyblue1", "1 year" = "steelblue2", 
+      "2 years" = "steelblue3", "5 years" = "steelblue4", "5+ years" = "steelblue4")
+  } else if (m == 2) {
+    c("Control" = "black", "0.5 year" = "darkseagreen1", "1 year" = "palegreen2", 
+      "2 years" = "palegreen3", "5 years" = "palegreen4", "5+ years" = "palegreen4")
+  } else {
+    c("Control" = "black", "0.5 year" = "lightgoldenrod1", "1 year" = "gold2", 
+      "2 years" = "gold3", "5 years" = "gold4", "5+ years" = "gold4")
+  }
+figure2_survival_plot <- ggplot(fig_1, aes(x = x)) +
+  geom_line(aes(y = mean, color = group), linewidth = 0.7) +
+  geom_ribbon(aes(ymin = lwr, ymax = upr, fill = group), alpha = 0.2) +
+  labs(title = title[m],
+       x = "Month",
+       y = "P",
+       caption = "Shaded bands: conditional Monte Carlo error intervals") +
+ scale_color_manual(values = fill_values, breaks = group_order) +
+    scale_fill_manual(values = fill_values, breaks = group_order) +
+  scale_x_continuous(breaks = seq(0, 60, by = 20)) +
+scale_y_continuous(limits = c(lim[m], 1))+
+  theme_minimal()+
+  theme_cowplot()+
+theme(
+        panel.grid = element_blank(),
+  panel.border = element_blank(),
+  axis.line.x.bottom = element_line(color = "black", linewidth = 1.0),
+  axis.line.y.left = element_line(color = "black", linewidth = 1.0),
+  axis.ticks = element_line(color = "black", linewidth = 1.0),
+  axis.text = element_text(color = "black", face = "bold", size = 15),
+  axis.title = element_text(face = "bold", color = "black"),
+        plot.title = element_text(hjust = 0.5))     # 标题居中
+  print(figure2_survival_plot)
+  ggsave(file.path(figure_dir, paste0("Figure2_survival_transition_", m, ".pdf")), figure2_survival_plot, width=7, height=6, dpi=300)
+  }
+end.rcode-->
+
+figure 2_2-固定时间对应中位生存时间
+<!--begin.rcode
+library(ggplot2)
+library(cowplot)
+figure2_sur_med <- read.csv(file.path(data_dir, "figure2_sur_med.csv"))
+col<-dim(figure2_sur_med)[2]/3
+sur_med<-list()
+for(m in 1:3){
+  sur_med[[m]]<-figure2_sur_med[,((m-1)*col+1):((m-1)*col+col)]
+}
+
+for(m in 1:3){
+lim<-c(60,100,45)
+title<-c("Median survival time (PHIV-AHD)","Overall survival from PHIV","Median survival time (AHD-Death)")
+sur_med_1<-sur_med[[m]]
+sur_med_1<-as.data.frame(cbind(as.character(c(1:6)),sur_med_1))
+sur_med_1[,2:4]<-apply(sur_med_1[,2:4],2,function(x){as.numeric(x)})
+colnames(sur_med_1)<-c("group","mean","lower","upper")
+sur_med_1$label<-paste0(round(sur_med_1$mean,1),"(",round(sur_med_1$lower,1),",",round(sur_med_1$upper,1),")")
+
+  fill_values <- if (m == 1) {
+  c("1" = "grey","2" = "skyblue1","3" = "steelblue1",  "4" = "steelblue2", "5"="steelblue3", "6"="steelblue4")
+} else if (m == 2) {
+  c("1" = "grey","2" = "darkseagreen1","3" = "palegreen1",  "4" = "palegreen2", "5"="palegreen3", "6"="palegreen4")
+} else {
+  c("1" = "grey","2" = "lightgoldenrod1","3" = "gold1",  "4" = "gold2", "5"="gold3", "6"="gold4")
+}
+  
+figure2_median_plot <- ggplot(sur_med_1, aes(x = group, y = mean,fill = group)) +
+  geom_col(width = 0.4) +
+  geom_errorbar(
+    aes(ymin = lower, ymax = upper),  # 置信区间
+    width = 0.2,                      # 误差条宽度
+    color = "black",                  # 误差条颜色
+    size = 0.8                        # 误差条粗细
+  ) +
+  geom_text(aes(label = label), vjust = -2) +  # 使用自定义标签
+  scale_fill_manual(values = fill_values) +
+scale_x_discrete(
+name = "The starting time of ART",
+labels = c("Control","0.5 year","1 year","2 years","5 years","5+ years") ) +  # 自定义标签
+  ylim(0,lim[m])+
+  theme_bw() +
+  #theme_minimal() + 
+  theme_cowplot()+
+  theme(
+        panel.grid = element_blank(),
+  panel.border = element_blank(),
+   axis.line.x.bottom = element_line(color = "black", linewidth = 1.0),
+  axis.line.y.left = element_line(color = "black", linewidth = 1.0),
+  axis.ticks = element_line(color = "black", linewidth = 1.0),
+  axis.text = element_text(color = "black", face = "bold", size = 15),
+  axis.title = element_text(face = "bold", color = "black"),
+        plot.title = element_text(hjust = 0.5))+     # 标题居中     # 标题居中
+  labs(
+    title = title[m],
+    x = "Group",
+    y = "Month"
+  )
+  print(figure2_median_plot)
+  #ggsave(file.path(figure_dir, paste0("Figure2_median_transition_", m, ".pdf")), figure2_median_plot, width=7, height=6, dpi=300)
+}
+
+end.rcode-->
+
+figure 3_1-state occupancy curves
+<!--begin.rcode
+library(ggplot2)
+library(cowplot)
+
+occupancy_long <- read.csv(file.path(data_dir, "figure3_state_occupancy_with_ci.csv"))
+scenario_order <- names(scenario_indices)
+occupancy_long$scenario <- factor(occupancy_long$scenario, levels = scenario_order)
+
+for (m in 1:3) {
+  lim <- rbind(c(0, 0.8), c(0, 0.50), c(0, 1.0))
+  fill_values <- c(
+  "Control"="grey1", 
+  "0.5 year" = "#3B7D6F", # 青绿
+  "2 years"  = "#4874A3", # 蓝色
+  "5 years"  = "#CD9630", # 土黄色
+  "5+ years" = "#8B6C9C"  # 紫色
+)
+  #fill_values <- if (m == 1) {
+  #  c("Control"="grey1", "0.5 year"="darkseagreen1", "2 years"="palegreen2", "5 years"="palegreen3", "5+ years"="palegreen4")
+  #} else if (m == 3) {
+   # c("Control"="grey1", "0.5 year"="lightsalmon", "2 years"="salmon2", "5 years"="salmon3", "5+ years"="salmon4")
+  #} else {
+  #  c("Control"="grey1", "0.5 year"="pink", "2 years"="pink1", "5 years"="pink3", "5+ years"="pink4")
+  #}
+  
+  state_data <- occupancy_long[occupancy_long$state_code == m, , drop = FALSE]
+  
+  figure3_proportion_plot <- ggplot(state_data, aes(x = month, y = occupancy, 
+                                                    color = scenario, fill = scenario, 
+                                                    linetype = scenario, group = scenario)) +
+    geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.6, color = NA) + # 95% CI
+    geom_line(linewidth = 1) +
+    scale_color_manual(values = fill_values) +
+    scale_fill_manual(values = fill_values) +
+    scale_linetype_manual(values = c(2, 1, 1, 1, 1)[seq_along(scenario_order)]) +
+    scale_y_continuous(limits = c(lim[m, 1], lim[m, 2]), labels = scales::percent) +
+    theme_bw() + theme_cowplot() +
+    theme(
+        panel.grid = element_blank(),
+  panel.border = element_blank(),
+   axis.line.x.bottom = element_line(color = "black", linewidth = 1.0),
+  axis.line.y.left = element_line(color = "black", linewidth = 1.0),
+  axis.ticks = element_line(color = "black", linewidth = 1.0),
+  axis.text = element_text(color = "black", face = "bold", size = 15),
+  axis.title = element_text(face = "bold", color = "black"),
+        plot.title = element_text(hjust = 0.5))+     # 标题居中     # 标题居中
+    labs(title = paste("State occupancy:", state_labels[m]),
+         x = "Month", y = "Proportion", 
+         color = "ART initiation", fill = "ART initiation", linetype = "ART initiation")
+  
+  print(figure3_proportion_plot)
+  ggsave(file.path(figure_dir, paste0("Figure3_proportion_transition_", m, ".pdf")),
+         figure3_proportion_plot, width = 7, height = 4, dpi = 300)
+}
+
+
+library(dplyr)
+library(ggrepel) # 如果需要防重叠标签，也可以用自带的 geom_text
+
+# 提取死亡率数据
+mortality_data <- occupancy_long %>% filter(state_code == 3)
+
+# 分离出 Control 数据，作为基准
+control_data <- mortality_data %>% 
+  filter(scenario == "Control") %>% 
+  select(month, control_occ = occupancy)
+
+# 计算其他情景与 Control 的差值（乘以 100 转为百分点）
+diff_data <- mortality_data %>%
+  filter(scenario != "Control") %>%
+  left_join(control_data, by = "month") %>%
+  mutate(
+    diff_occ = (control_occ - occupancy) * 100,
+    # 为了美观，也可以粗略计算差值的 CI (假设独立)
+    # 差值标准误 SE_diff = sqrt(SE_control^2 + SE_scenario^2)
+    diff_lower = ((control_occ - 1.96 * (upper - lower)/3.92) - (occupancy + 1.96 * (upper - lower)/3.92)) * 100, # 近似简写，下方有精确做法
+  )
+
+# 标签数据：取每个月最后一个点用于标记文字
+label_data <- diff_data %>% 
+  filter(month == max(month)) %>%
+  mutate(label = case_when(
+    scenario == "0.5 year" ~ "0.5y",
+    scenario == "2 years"  ~ "2y",
+    scenario == "5 years"  ~ "5y",
+    scenario == "5+ years" ~ "5+y",
+    TRUE ~ as.character(scenario)
+  ))
+
+# 复用 m=3 的配色（排除 Control）
+diff_colors <- c(
+  "0.5 year" = "#3B7D6F", # 青绿
+  "2 years"  = "#4874A3", # 蓝色
+  "5 years"  = "#CD9630", # 土黄色
+  "5+ years" = "#8B6C9C"  # 紫色
+)
+
+p_diff <- ggplot(diff_data, aes(x = month, y = diff_occ, color = scenario, group = scenario)) +
+  # geom_ribbon(aes(ymin = diff_lower, ymax = diff_upper, fill = scenario), alpha = 0.2, color = NA) + # 若需要差值的CI阴影取消这行注释
+  geom_hline(yintercept = 0, color = "grey80") +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = diff_colors) +
+  scale_fill_manual(values = diff_colors) +
+  # 在曲线右侧添加标签
+  geom_text(data = label_data, aes(label = label), hjust = -0.2, size = 4, show.legend = FALSE) +
+  scale_x_continuous(breaks = seq(0, max(diff_data$month), by = 30), 
+                     expand = expansion(mult = c(0, 0.1))) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.1))) +
+  theme_bw() + theme_cowplot() +
+  theme(
+        panel.grid = element_blank(),
+  panel.border = element_blank(),
+   axis.line.x.bottom = element_line(color = "black", linewidth = 1.0),
+  axis.line.y.left = element_line(color = "black", linewidth = 1.0),
+  axis.ticks = element_line(color = "black", linewidth = 1.0),
+  axis.text = element_text(color = "black", face = "bold", size = 15),
+  axis.title = element_text(face = "bold", color = "black"),
+        plot.title = element_text(hjust = 0.5))+     # 标题居中     # 标题居中
+  labs(
+    title = "Absolute reduction in mortality",
+    x = "Months",
+    y = "Percentage points"
+  )
+
+print(p_diff)
+ggsave(file.path(figure_dir, "Figure3_Absolute_Reduction_Mortality.pdf"), 
+       p_diff, width = 7, height = 4, dpi = 300)
+
+end.rcode-->
+
+figure 3_2，桑葚图
+<!--begin.rcode
+frequency_table<-read.csv(file.path(data_dir, "figure3_frequency_table.csv"))
+library(dplyr)
+library(tidyr)
+
+time_vars <- c("baseline", "year1", "year4", "year8", "year12")
+
+# 应全部 = 1
+library(ggalluvial)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(scales)
+
+col <- c(
+  "1" = "mediumaquamarine",
+  "2" = "pink1",
+  "3" = "lightsalmon2"
+)
+col <- c(
+  "1" = "#6FAF9C",   # 青绿：低饱和 + 中等明度
+  "2" = "#D98F92",   # 粉：低饱和 + 中等明度
+  "3" = "#D98F6B"    # 杏橙：低饱和 + 中等明度
+)
+
+time_vars <- c("baseline", "year1", "year4", "year8", "year12")
+
+figure_dir <- file.path(data_dir, "figure")
+
+groups <- unique(as.character(frequency_table$group))
+
+for (g in groups) {
+  # 1. 取出当前 group
+  freq_g <- frequency_table %>%
+    filter(as.character(group) == g)
+  
+  # 2. 转成 ggalluvial 需要的 lodes 长格式
+  # 每一行原始组合对应一个 alluvium；五个时间点各一行；value = n
+  long_g <- freq_g %>%
+    mutate(alluvium = row_number()) %>%
+    pivot_longer(
+      cols = all_of(time_vars),
+      names_to = "x",
+      values_to = "stratum"
+    ) %>%
+    mutate(
+      x = factor(x, levels = time_vars),
+      stratum = factor(as.character(stratum), levels = names(col)),
+      value = n
+    )
+  
+  # 3. 计算每个时间点、每个状态的百分比标签
+  label_df <- long_g %>%
+    group_by(x, stratum) %>%
+    summarise(value = sum(value), .groups = "drop") %>%
+    group_by(x) %>%
+    mutate(
+      prop = value / sum(value),
+      label = scales::percent(prop, accuracy = 0.1)
+    ) %>%
+    ungroup()
+  
+  # 4. 绘图
+  p <- ggplot(
+    long_g,
+    aes(
+      x = x,
+      stratum = stratum,
+      alluvium = alluvium,
+      y = value,
+      fill = stratum
+    )
+  ) +
+    geom_flow(
+      width = 0.3,
+      curve_type = "sine",
+      alpha = 0.5,
+      color = "white",
+      linewidth = 0.1
+    ) +
+    geom_stratum(
+      width = 0.28,
+      color = NA
+    ) +
+    geom_text(
+      data = label_df,
+      stat = "stratum",
+      aes(x = x, stratum = stratum, y = value, label = label),
+      inherit.aes = FALSE,
+      size = 2,
+      color = "black"
+    ) +
+    scale_fill_manual(values = col, drop = FALSE) +
+    scale_x_discrete(
+      labels = c(
+        baseline = "Baseline",
+        year1    = "Year 1",
+        year4    = "Year 4",
+        year8    = "Year 8",
+        year12   = "Year 12"
+      )
+    ) +
+    theme_void() +
+    theme(legend.position = "none")
+  
+  p
+  
+  # 5. 保存
+  file_name <- paste0(
+    "alluvial_",
+    gsub("[^A-Za-z0-9_.-]", "_", g),
+    "_2.pdf"
+  )
+  
+  ggsave(
+    filename = file.path(figure_dir, file_name),
+    plot = p,
+    width = 8,
+    height = 5,
+    dpi = 300
+  )
+  
+  # 如需在 RStudio 中逐张显示，可取消下面注释
+   print(p)
+}
+end.rcode-->
+
+figure 4_1—所有中位时间
+<!--begin.rcode
+library(ggplot2)
+library(cowplot)
+library(readr)
+library(splines)
+figure4_med_all<- read.csv(file.path(data_dir, "figure4_med_all.csv"))
+figure4_med_all_cycle<- readRDS(file.path(data_dir, "figure4_med_all_cycle.rds"))
+turning_interval<- readRDS(file.path(data_dir, "figure4_turning_interval.rds"))
+#K0 not include
+col<-dim(figure4_med_all)[2]/3
+med_all <- vector("list", 3L)
+med_all_cycle <- vector("list", 3L)
+for(m in 1:3){
+  med_all[[m]]<-figure4_med_all[seq_len(K),((m-1)*col+1):((m-1)*col+col)]
+  med_all_cycle[[m]]<-figure4_med_all_cycle[[m]][, seq_len(K)]
+}
+ 
+#基于med_all_cycle进行每条cycle的spline拟合，得到mean和95%分位数
+library(splines)
+stopifnot(length(med_all_cycle) == 3L)
+med_fit <- vector("list", length(med_all_cycle))
+df_spline <- 5L
+for (m in seq_along(med_all_cycle)) {
+  cycle_mat <- med_all_cycle[[m]]
+  storage.mode(cycle_mat) <- "numeric"
+  
+  n_cycle <- nrow(cycle_mat)
+  K <- ncol(cycle_mat)
+  x <- seq_len(K)
+  
+  # 每个 cycle 单独拟合；有限观测不足或拟合失败时返回 NA 曲线
+  fit_one_cycle <- function(y) {
+    valid <- is.finite(y)
+    
+    # df = 5 的样条至少需要 6 个有效观测点
+    if (sum(valid) < df_spline + 1L) {
+      return(rep(NA_real_, K))
+    }
+    fit <- tryCatch(
+      lm(y ~ splines::ns(x, df = df_spline),data = data.frame(x = x[valid], y = y[valid])),
+      error = function(e) NULL)
+    if (is.null(fit) || any(!is.finite(coef(fit)))) {
+      return(rep(NA_real_, K))
+    }
+    pred <- tryCatch(
+      as.numeric(predict(fit, newdata = data.frame(x = x))),
+      error = function(e) rep(NA_real_, K)
+    )
+    # 预测结果异常时也将该 cycle 排除
+    if (length(pred) != K || any(!is.finite(pred))) {
+      return(rep(NA_real_, K))
+    }
+    pred
+  }
+  
+  # 输出矩阵：行对应 cycle，列对应月份
+  fitted_curves <- t(vapply(seq_len(n_cycle),function(i) fit_one_cycle(cycle_mat[i, ]),numeric(K)))
+  n_used <- sum(rowSums(is.finite(fitted_curves)) > 0L)
+  if (n_used == 0L) {
+    stop("路径 ", m, " 没有可用于样条拟合的 cycle。")
+  }
+  if (n_used < n_cycle) {
+    warning("路径 ", m, "：", n_cycle - n_used," 个 cycle 因有效数据不足或拟合失败而被跳过。")
+  }
+  
+  # 对每个月汇总成功拟合的曲线，忽略 NA、NaN、Inf
+  summarize_month <- function(z) {
+    z <- z[is.finite(z)]
+    if (!length(z)) {
+      return(c(mean = NA_real_, lower_95 = NA_real_, upper_95 = NA_real_))
+    }
+    c(mean = mean(z),lower_95 = unname(quantile(z, 0.025)),upper_95 = unname(quantile(z, 0.975)))
+  }
+  
+  summary_mat <- t(apply(fitted_curves, 2, summarize_month))
+  med_fit[[m]] <- data.frame(
+    mean = summary_mat[, "mean"],
+    lower_95 = summary_mat[, "lower_95"],
+    upper_95 = summary_mat[, "upper_95"]
+  )
+  
+  rownames(med_fit[[m]]) <- paste0("month_", x)
+}
+names(med_fit) <- paste0("path_", seq_along(med_fit))
+
+for(m in 1:3){
+dat_figure<-cbind(x=1:K,med_all[[m]],med_fit[[m]])
+colnames(dat_figure)<-c("x","y","lwr","upr","y_spline","y_slwr","y_supr")
+point_uncertainty <- turning_interval[[m]]$uncertainty
+label_rows <- point_uncertainty[point_uncertainty$boundary %in% c("Start", "End"), ,drop = FALSE]
+point<-label_rows$cycle_median
+lable <- sprintf("%.2f months (%.2f–%.2f)",label_rows$cycle_median,label_rows$lower_95,label_rows$upper_95)
+y_point <- dat_figure$y_spline[as.integer(round(point))]
+lim<-rbind(c(5,65),c(20,100),c(10,50))
+title<-c("Median survival time (PHIV-AHD)","Overall survival from PHIV","Median survival time (AHD-Death)")
+color<-c("steelblue1","palegreen3","lightgoldenrod1")
+figure4<-ggplot(dat_figure, aes(x=x))+
+ geom_point(aes(y = y), color = "grey", size = 1) +
+ geom_ribbon(aes(ymin = y_slwr, ymax = y_supr), 
+              fill = color[m], alpha = 0.5) + 
+  geom_line(aes(y = y_spline), color = color[m], size = 1) + 
+  annotate("segment", x = point[1], xend = point[1],
+           y = lim[m, 1], yend = y_point[1],
+           color = "orange", linetype = "dashed", linewidth = 1) +
+  annotate("text", x = point[1], y = y_point[1],
+           label = lable[1], color = "black", vjust = 3) +
+  annotate("segment", x = point[2], xend = point[2],
+           y = lim[m, 1], yend = y_point[2],
+           color = "orange", linetype = "dashed", linewidth = 1) +
+  annotate("text", x = point[2], y = y_point[2],
+           label = lable[2], color = "black", vjust = 5) +
+  ylim(lim[m,1],lim[m,2])+
+  theme_bw() +
+  #theme_minimal() +
+  theme_cowplot()+
+ theme(
+        panel.grid = element_blank(),
+  panel.border = element_blank(),
+   axis.line.x.bottom = element_line(color = "black", linewidth = 1.0),
+  axis.line.y.left = element_line(color = "black", linewidth = 1.0),
+  axis.ticks = element_line(color = "black", linewidth = 1.0),
+  axis.text = element_text(color = "black", face = "bold", size = 15),
+  axis.title = element_text(face = "bold", color = "black"),
+        plot.title = element_text(hjust = 0.5))+     # 标题居中     # 标题居中
+  labs(x = "Month", y = "Survival time", title = title[m])#disease progression
+print(figure4)
+ggsave(file.path(figure_dir, paste0("Figure4_", m, ".pdf")), figure4, width = 6, height = 6, dpi = 300)
+}
+end.rcode-->
+
+figure 4_2-折线图
+<!--begin.rcode
+library(ggplot2)
+library(cowplot)
+
+# ==========================================
+# 1. 数据整理与坐标计算
+# ==========================================
+list_all_pts <- list()
+list_color_pts <- list()
+list_red_pts <- list()
+list_red_lines <- list()
+list_turn_pts <- list()
+list_slopes <- list()
+
+# 设定更深的红色
+red_color <- "firebrick3" 
+
+for(m in 1:3){
+  path_name <- c("PHIV-AHD", "PHIV-Death", "AHD-Death")[m]
+  y_vals <- as.numeric(med_fit[[m]][, 1]) 
+  n_pts <- length(y_vals)
+  
+  # 获取转折点 (红线起点)
+  point_uncertainty <- turning_interval[[m]]$uncertainty
+  label_rows <- point_uncertainty[point_uncertainty$boundary %in% c("Start", "End"), , drop = FALSE]
+  pt <- label_rows$cycle_median
+  pt_new <- (K + 1) - pt
+  min_pt_new <- min(pt_new)
+  
+  # 【核心修改】直接在新坐标轴上定义这 9 个点，用 min_pt_new 替换第 5 个点
+  x_new_target <- c(1, 21, 41, 61, 101, 121, 141, 155)
+  x_new_all <- sort(unique(c(x_new_target, min_pt_new)))
+  x_new_all <- x_new_all[x_new_all >= 1 & x_new_all <= 155]
+  
+  # 映射回原数据索引提取 y 值
+  x_orig <- (K + 1) - x_new_all
+  x_orig <- pmax(1, pmin(x_orig, n_pts))
+  y_target <- y_vals[round(x_orig)]
+  
+  # 构建当前路径的所有点
+  df_pts <- data.frame(
+    x_new = x_new_all,
+    y = y_target,
+    path = path_name
+  )
+  df_pts <- df_pts[is.finite(df_pts$y), ]
+  list_all_pts[[m]] <- df_pts
+  
+  # 准确提取转折点数据
+  turn_idx <- which.min(abs(df_pts$x_new - min_pt_new))
+  df_turn <- df_pts[turn_idx, ]
+  df_turn$label <- sprintf("(%d, %.2f)", round(df_turn$x_new), df_turn$y)
+  list_turn_pts[[m]] <- df_turn
+  
+  # 划分普通点和红线段上的点
+  list_color_pts[[m]] <- df_pts[df_pts$x_new < df_turn$x_new, ]
+  list_red_pts[[m]]   <- df_pts[df_pts$x_new > df_turn$x_new, ]
+  list_red_lines[[m]] <- df_pts[df_pts$x_new >= df_turn$x_new, ]
+  
+  # 计算两点之间的斜率
+  df_slopes <- data.frame()
+  if(nrow(df_pts) >= 2) {
+    for(i in 1:(nrow(df_pts)-1)){
+      x1 <- df_pts$x_new[i]
+      x2 <- df_pts$x_new[i+1]
+      y1 <- df_pts$y[i]
+      y2 <- df_pts$y[i+1]
+      
+      slope <- abs(y2 - y1) / abs(x2 - x1)
+      lbl <- sprintf("%.3f", slope)
+      
+      # 最左侧第一段加上 "Slope" 前缀
+      if(x1 == 1) lbl <- paste("Slope", lbl) 
+      
+      df_slopes <- rbind(df_slopes, data.frame(
+        path = path_name,
+        x_mid = (x1 + x2) / 2,
+        y_mid = (y1 + y2) / 2,
+        label = lbl
+      ))
+    }
+  }
+  list_slopes[[m]] <- df_slopes
+}
+
+# 合并所有数据
+all_full_pts <- do.call(rbind, list_all_pts)
+all_color_pts <- do.call(rbind, list_color_pts)
+all_red_pts <- do.call(rbind, list_red_pts)
+all_red_lines <- do.call(rbind, list_red_lines)
+all_turn_pts <- do.call(rbind, list_turn_pts)
+all_slopes <- do.call(rbind, list_slopes)
+
+# 调整斜率文字位置使其在折线下方
+all_slopes$y_mid <- all_slopes$y_mid - 1.5
+
+# ==========================================
+# 2. 绘图部分
+# ==========================================
+figure_combined <- ggplot() +
+  # 1. 整体基础连线 (按 x_new 从小到大完美连线)
+  geom_line(data = all_full_pts, aes(x = x_new, y = y, color = path), size = 1) +
+  
+  # 2. 左侧彩色散点 (转折点之前)
+  geom_point(data = all_color_pts, aes(x = x_new, y = y, color = path, shape = path), size = 3.5) +
+  
+  # 3. 红色折线段覆盖 (转折点及之后)
+  geom_line(data = all_red_lines, aes(x = x_new, y = y, color = "Effective DT (lower ICER)", group = path), size = 1.5) +
+  
+  # 4. 右侧红色散点 (形状保持不变，统一涂深红)
+  geom_point(data = all_red_pts, aes(x = x_new, y = y, shape = path), color = red_color, size = 3.5) +
+  
+  # 5. 转折点大圆点标记 (深红)
+  geom_point(data = all_turn_pts, aes(x = x_new, y = y, color = "Turning point (DT*, MSE*)", shape = "Turning point (DT*, MSE*)"), size = 4.5) +
+  
+  # 6. 文字标签 (转折点坐标 & 斜率)
+  geom_text(data = all_turn_pts, aes(x = x_new, y = y + 2.5, label = label), size = 4.5, fontface = "bold") +
+  geom_text(data = all_slopes, aes(x = x_mid, y = y_mid, label = label), size = 4) +
+  
+  # 坐标轴与标题设定
+  scale_x_continuous(breaks = seq(0, 160, by = 20), limits = c(0, 160)) +
+  coord_cartesian(ylim = c(5, 95)) +
+  labs(
+    title = "Comparison of ICER curves (Slope = 1/ICER)",
+    x = "ART cost of DT (Month)\n(DT= DF*(156)-STT*)",
+    y = "median survival time (Month)"
+  ) +
+  
+  # 颜色与图例设定
+  scale_color_manual(
+    values = c(
+      "PHIV-AHD" = "steelblue1",
+      "PHIV-Death" = "palegreen3",
+      "AHD-Death" = "lightgoldenrod1",
+      "Effective DT (lower ICER)" = red_color,
+      "Turning point (DT*, MSE*)" = red_color
+    ),
+    breaks = c("Turning point (DT*, MSE*)", "Effective DT (lower ICER)", "AHD-Death", "PHIV-AHD", "PHIV-Death")
+  ) +
+  scale_shape_manual(
+    values = c(
+      "PHIV-AHD" = 17,         # 三角形
+      "PHIV-Death" = 15,       # 正方形
+      "AHD-Death" = 16,        # 圆形
+      "Turning point (DT*, MSE*)" = 16
+    ),
+    guide = "none" 
+  ) +
+  
+  # 图例定制 (高度还原原图样式)
+  guides(
+    color = guide_legend(
+      override.aes = list(
+        shape = c(16, 16, 16, 17, 15),            
+        linetype = c("blank", "solid", "blank", "blank", "blank"),
+        size = c(4.5, 1.5, 3.5, 3.5, 3.5),
+        color = c(red_color, red_color, "lightgoldenrod1", "steelblue1", "palegreen3")
+      ),
+      keywidth = unit(1.5, "cm")
+    )
+  ) +
+  
+  # 主题美化
+  theme_classic() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 18),
+    axis.title = element_text(face = "bold", size = 14),
+    axis.text = element_text(size = 15, color = "black"),
+    axis.line = element_line(size = 1),
+    axis.ticks = element_line(size = 1),
+    legend.position = c(0.25, 0.8),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 12),
+    legend.background = element_blank(),
+    legend.key = element_blank()
+  )
+
+print(figure_combined)
+ggsave(file.path(figure_dir, "Figure4_combined_modified.pdf"), figure_combined, width = 6, height = 6, dpi = 300)
+end.rcode-->
+
+#Part5: 亚组分析
+<!--begin.rcode
+#提取变量
+card<- read.csv(file.path(input_dir, "card_ya.csv"))
+colnames(card)#9095
+colnames(card)<-c("id","card_num","gender","born","Marital_Status","Nation","Education")
+
+#划分变量
+#1.性别
+table(card$gender)
+#2.年龄
+#进组（2012）年龄（10-18青少年-1，19-45青年-2，46-65中老年）
+#出生年龄(1994<=y<2002,1967<=y<1994,1947=<y<1967)
+library("lubridate")
+card$born<-year(card$born)
+card<-card[which(card$born<2002),]#8973
+card<-card[which(card$born>=1947),]#8543
+card$born_year<-cut(card$born,c(1946,1966,1993,2001),c("M_E","youth","Teenager"))
+table(card$born_year)
+#3. 婚姻状况(不详;离异或丧偶;未婚;已婚有配偶)
+table(card$Marital_Status)
+card<-card[which((card$Marital_Status=="离异或丧偶")|(card$Marital_Status=="未婚")|(card$Marital_Status=="已婚有配偶")),]
+#4. 民族(汉族；少数民族)
+table(card$Nation)
+card$Nation<-ifelse(card$Nation=="汉族","汉族","少数民族")
+#5. 教育水平(小学及以下，初中，高中及以上)
+table(card$Education)
+card$Education<-ifelse(card$Education %in% c("文盲", "小学"), "小学及以下", card$Education)
+card$Education<-ifelse(card$Education %in% c("大专及以上", "高中或中专"), "高中及以上", card$Education)
+card<-card[which((card$Education=="小学及以下")|(card$Education=="高中及以上")|(card$Education=="初中")),]
+
+colnames(card)
+#合并整理出亚组数据
+dat_flw <- read.csv(file.path(data_dir, "dat_flw_1.csv"))
+patient_ids <- as.character(dat_flw$id)
+
+subgroup_levels <- list(
+  gender = c("男", "女"),
+  Marital_Status = c("离异或丧偶", "未婚", "已婚有配偶"),
+  Nation = c("汉族", "少数民族"),
+  Education = c("初中", "高中及以上", "小学及以下"),
+  born_year = c("M_E", "youth", "Teenager")
+)
+
+day_ya_row <- matrix(
+  NA_character_,
+  nrow = length(patient_ids),
+  ncol = 0L
+)
+
+for (var_name in names(subgroup_levels)) {
+  values <- as.character(card[[var_name]])
+  classes <- subgroup_levels[[var_name]]
+
+  unexpected <- setdiff(unique(values[!is.na(values)]), classes)
+  if (length(unexpected)) {
+    stop(
+      var_name, " 出现未定义的类别：",
+      paste(unexpected, collapse = "、")
+    )
+  }
+
+  for (group_value in classes) {
+    group_card_ids <- unique(as.character(
+      card$id[!is.na(values) & values == group_value]
+    ))
+    group_ids <- patient_ids[patient_ids %in% group_card_ids]
+
+    row <- rep(NA_character_, length(patient_ids))
+    if (length(group_ids)) {
+      row[seq_along(group_ids)] <- group_ids
+    }
+
+    day_ya_row <- cbind(day_ya_row, row)
+    colnames(day_ya_row)[ncol(day_ya_row)] <- group_value
+  }
+}
+
+day_ya_row <- as.data.frame(day_ya_row, check.names = FALSE)
+summary(day_ya_row)
+
+write.csv(
+  day_ya_row,
+  file.path(data_dir, "day_ya_row.csv"),
+  row.names = FALSE
+)
+
+end.rcode-->
+<p>增加早晚发现的亚组</p>
+<!--begin.rcode
+library(readr)
+dat_ya_on<- read.csv(file.path(input_dir, "tab_old_new.csv"))
+card_on<-card[,c(1,2)]#9095
+colnames(card_on)<-c("id","卡片编号")
+day_ya_1<-merge(card_on,dat_ya_on,by="卡片编号")[,-1]
+
+library(readr)
+dat_flw <- read.csv(file.path(data_dir, "dat_flw_1.csv"))
+patient_ids <- as.character(dat_flw$id)
+
+day_ya_row <- read.csv(
+  file.path(data_dir, "day_ya_row.csv"),
+  check.names = FALSE
+)
+colnames(day_ya_row)
+if (nrow(day_ya_row) != length(patient_ids)) {
+  stop("day_ya_row 行数与 dat_flw 患者数不一致。")
+}
+
+new_ids <- unique(as.character(
+  day_ya_1$id[
+    !is.na(day_ya_1$Recent_LAg_result) &
+      day_ya_1$Recent_LAg_result == "确认"
+  ]
+))
+new_ids <- patient_ids[patient_ids %in% new_ids]
+
+row <- rep(NA_character_, length(patient_ids))
+if (length(new_ids)) row[seq_along(new_ids)] <- new_ids
+day_ya_row$new <- row
+
+old_ids <- unique(as.character(
+  day_ya_1$id[
+    !is.na(day_ya_1$Recent_LAg_result) &
+      day_ya_1$Recent_LAg_result == "既往"
+  ]
+))
+old_ids <- patient_ids[patient_ids %in% old_ids]
+
+row <- rep(NA_character_, length(patient_ids))
+if (length(old_ids)) row[seq_along(old_ids)] <- old_ids
+day_ya_row$old <- row
+write.csv(day_ya_row, file.path(data_dir, "day_ya_row.csv"), row.names=FALSE)
+end.rcode-->
+
+#亚组分析结果
+<!--begin.rcode
+library(readr)
+dat_flw<-read.csv(file.path(data_dir, "dat_flw_1.csv"))
+dat_x<-read.csv(file.path(data_dir, "dat_x_1.csv"))
+day_ya_row<-read.csv(file.path(data_dir, "day_ya_row.csv"))
+ya_name<-colnames(day_ya_row)
+result_ya_all <- setNames(vector("list", length(ya_name)), ya_name)
+subgroup_errors <- setNames(vector("list", length(ya_name)), ya_name)
+for(cla in seq_along(ya_name)){
+result_ya <- tryCatch({
+#1.
+ya_dir <- file.path(data_dir, paste0("ya/",ya_name[cla]))
+dir.create(ya_dir, showWarnings=FALSE, recursive=TRUE)
+row<-as.data.frame(day_ya_row[,cla])
+colnames(row)<-c("id")
+dat_flw_ya<-merge(dat_flw,row,by="id")
+dat_x_ya<-merge(dat_x,row,by="id")
+write.csv(dat_flw_ya,file.path(ya_dir, "dat_flw_ya.csv"), row.names=FALSE)
+write.csv(dat_x_ya,file.path(ya_dir, "dat_x_ya.csv"), row.names=FALSE)
+
+#2.
+dat_flw_ya<-dat_flw_ya[,-1]
+dat_x_ya<-dat_x_ya[,-1]
+n_patients <-dim(dat_flw_ya)[1] # The number of samples
+K0 <- dim(dat_flw_ya)[2]
+q <- 1
+set.seed(123)
+x_list <- list()
+x_list[[1]] <- dat_x_ya[,-1]#去掉基线
+names(x_list) <- c("Covariate1")
+C1<-data_sur_extract(dat_flw_ya,x_list,q)
+write.csv(C1,file.path(ya_dir, "C_sample.csv"), row.names=FALSE)
+
+#3.
+data_sur<-C1
+M<-4
+K<-K0-1
+dat_x_var <- as.matrix(dat_x_ya)
+storage.mode(dat_x_var) <- "numeric"
+stopifnot(ncol(dat_x_var) == K + 1L)
+bcmc_result<-beta_of_bcmc(data_sur,dat_x_var,M,K,s0=2.5,lamstar=0.05,
+                            seed_base=20261010L)
+bcmc_diag_detail <- do.call(rbind, lapply(seq_len(M), function(m) {
+  cols <- ((m - 1L) * 2L + 1L):((m - 1L) * 2L + 2L)
+  z <- bcmc_result$info_all[, cols, drop=FALSE]
+  data.frame(transition=m, parameter=rownames(z), ESS=as.numeric(z[,1]),
+             Rhat=as.numeric(z[,2]), row.names=NULL)
+}))
+bcmc_diag_summary <- do.call(rbind, lapply(seq_len(M), function(m) {
+  z <- bcmc_diag_detail[bcmc_diag_detail$transition == m, , drop=FALSE]
+  data.frame(transition=m, min_ESS=min(z$ESS, na.rm=TRUE),
+             max_Rhat=max(z$Rhat, na.rm=TRUE),
+             pass=all(is.finite(z$ESS)) && all(is.finite(z$Rhat)) &&
+               min(z$ESS, na.rm=TRUE) >= 400 && max(z$Rhat, na.rm=TRUE) <= 1.09)
+}))
+write.csv(bcmc_diag_summary, file.path(ya_dir, "bcmc_diagnostics_summary.csv"), row.names=FALSE)
+if (any(!bcmc_diag_summary$pass)) {
+  warning("BCMC diagnostics failed the prespecified screen (ESS >= 400 and R-hat <= 1.09) for one or more transitions; downstream projections will continue and must be interpreted cautiously.")
+}
+bcmc<-bcmc_result$beta_post_all[1:K,]
+bcmc_posterior <- bcmc_result$bcmc_posterior
+lambda_posterior <- bcmc_result$lambda_posterior
+saveRDS(lambda_posterior, file.path(ya_dir, "lambda_posterior.rds"))
+write.csv(bcmc, file.path(ya_dir, "bcmc.csv"), row.names=FALSE)
+saveRDS(bcmc_posterior, file.path(ya_dir, "bcmc_posterior.rds"))
+
+#4.
+bcmc_fit_all<-bcmc_fitting(bcmc,bcmc_posterior,M,K)
+names(bcmc_fit_all) <- paste0("transition_", seq_len(4))
+saveRDS(bcmc_fit_all, file.path(ya_dir, "bcmc_fit_all.rds"))
+
+#5.
+K <- ncol(as.matrix(lambda_posterior[[1]]))
+transition <- data.frame(
+  from = c("PFS", "PD", "PFS", "PD"),
+  to   = c("PD", "PFS", "Death", "Death")
+)
+params_est <- vector("list", 4L)
+
+# lambda_k 是区间 [a[k], a[k+1]] 的分段基线风险；
+# 用区间中点代表该段的时间位置
+a <- 0:K
+time_mid <- (a[-length(a)] + a[-1L]) / 2
+bin_width <- diff(a)
+stopifnot(
+  length(lambda_posterior) == 4L,
+  length(a) == K + 1L,
+  all(diff(a) > 0)
+)
+for (m in 1:4) {
+  lambda_draws <- as.matrix(lambda_posterior[[m]])
+  if (ncol(lambda_draws) != K) {
+    stop("转移 ", m, " 的 lambda_posterior 列数与 K 不一致")
+  }
+  
+  storage.mode(lambda_draws) <- "numeric"
+  
+  # 用每个时间点的后验均值作为待拟合的分段风险曲线
+  lambda_curve <- colMeans(lambda_draws, na.rm = TRUE)
+  
+  # 对数拟合要求风险率为正；排除非有限或非正的区间
+  keep <- is.finite(lambda_curve) & lambda_curve > 0 &
+    is.finite(time_mid) & time_mid > 0
+  
+  if (sum(keep) < 3L) {
+    stop(
+      "转移 ", m,
+      " 可用于 Weibull 拟合的正风险区间少于 3 个；",
+      "不宜生成 Weibull params_est。"
+    )
+  }
+  
+  # h0(t) = lambda_weibull * kappa * t^(kappa - 1)
+  # 因此 log(h0(t)) 对 log(t) 为直线，区间宽度作为拟合权重
+  fit <- lm(
+    log(lambda_curve[keep]) ~ log(time_mid[keep]),
+    weights = bin_width[keep]
+  )
+  
+  intercept <- unname(coef(fit)[1])
+  slope <- unname(coef(fit)[2])
+  
+  kappa <- 1 + slope
+  if (!is.finite(kappa) || kappa <= 0) {
+    stop(
+      "转移 ", m, " 拟合得到 kappa <= 0，",
+      "该后验风险曲线不能用有效 Weibull 风险函数表示。"
+    )
+  }
+  
+  # log(lambda_curve) 截距 = log(lambda_weibull * kappa)
+  lambda_weibull <- exp(intercept) / kappa
+  
+  # 保持原 params_est 格式：
+  # c(from, to, kappa, lambda, transition_id)
+  params_est[[m]] <- c(
+    transition$from[m],
+    transition$to[m],
+    kappa,
+    lambda_weibull,
+    m
+  )
+  
+}
+saveRDS(params_est, file.path(ya_dir, "params_est.rds"))
+
+#6.
+dat_flw_ya<-read.csv(file.path(ya_dir, "dat_flw_ya.csv"))
+dat_x_ya<-read.csv(file.path(ya_dir, "dat_x_ya.csv"))
+dat_flw_ya<-dat_flw_ya[,-1]
+dat_x_ya<-dat_x_ya[,-1]
+bcmc_fit_all<-readRDS(file.path(ya_dir, "bcmc_fit_all.rds"))
+params_est<-readRDS(file.path(ya_dir, "params_est.rds"))
+
+
+n_patients <-dim(dat_flw_ya)[1] 
+K0 <- dim(dat_flw_ya)[2]
+M<-4
+K<-K0-1
+sit<-apply(dat_flw_ya,1,function(x){min(which(is.na(x)==FALSE))})
+first_state <- apply(dat_flw_ya, 1, function(x) {
+  observed <- x[!is.na(x)]
+  if (!length(observed)) return(NA_real_)
+  as.numeric(observed[1])
+})
+
+p1 <- mean(first_state == 1, na.rm = TRUE)
+
+if (!is.finite(p1)) {
+  stop("无法计算该亚组的 PHIV 初始占比。")
+}
+
+beta <- log(do.call(rbind, lapply(bcmc_fit_all, function(x) as.numeric(x[,1]))))
+beta_list <- list(Covariate1=beta)
+
+n_sim <- 500
+n_cycle <-100
+ya_out <- run_part4_ya(
+  beta_list, params_est, K, p1,
+  n_sim_ya = n_sim,
+  n_cycle_ya = n_cycle,
+  seed_ya = 20261010L + cla* 1000000L
+)
+#1)hr的最小值和对应时间
+hr_min_ya <- apply(beta_list[[1]], 1, function(x) {
+  min_val <- min(x, na.rm = TRUE)
+  sprintf("%.2f",exp(min_val))
+})
+hr_time_ya <- apply(beta_list[[1]], 1, function(x) {
+  col_idx <- which.min(x)
+})
+
+hr_ya<-cbind(hr_min_ya,hr_time_ya)[c(1,3,4),]
+#2)各启动组对应的中位生存时间和置信区间
+med_6_ya <- do.call(rbind, lapply(ya_out$figure2_sur_med, function(x) {
+  df <- as.data.frame(x)
+  str_vec <- sprintf("%.2f (%.2f–%.2f)",df[, 1],df[, 2],df[, 3])
+  matrix(str_vec, nrow = 1)
+}))
+colnames(med_6_ya)<-c("Control","0.5","1","2","5","5+")
+#3)
+raw_list <- ya_out$figure4_med_all_cycle
+med_all_ya <- lapply(raw_list, function(mat) {
+  if (nrow(mat) == 1) {
+    res_mat <- rbind(mean = as.numeric(mat[1, ]), 
+                     lwr  = as.numeric(mat[1, ]), 
+                     upr  = as.numeric(mat[1, ]))
+  } else {
+    res_mat <- apply(mat, 2, function(x) {
+      safe_t_summary(x)
+    })
+  }
+  res_df <- as.data.frame(t(res_mat))
+  colnames(res_df) <- c("mean", "lwr", "upr")
+  return(res_df)
+})
+names(med_all_ya) <- names(raw_list)
+#4)计算得到的turning interval和置信区间
+turning_tab<-ya_out$turning_points[,c(4:9)]
+turning_start_ya<-sprintf("%.2f (%.2f–%.2f)",turning_tab$median_start_month,turning_tab$start_lower_95,turning_tab$start_upper_95)
+turning_end_ya<-sprintf("%.2f (%.2f–%.2f)",turning_tab$median_end_month,turning_tab$end_lower_95,turning_tab$end_upper_95)
+turning_ya<-cbind(turning_start_ya,turning_end_ya)
+#5)turning interval前后两端的中位生存时间的平均值
+boundaries<-turning_tab[,c(1,4)]
+MST_mean <- matrix(NA_real_, nrow = 3, ncol = 2)
+colnames(MST_mean) <- c("mean_start_phase", "mean_end_phase")
+rownames(MST_mean) <- names(med_all_ya)
+for (i in 1:3) {
+  start_point <- boundaries[i, 1]  
+  end_point <- boundaries[i, 2]   
+  mean_vals <- med_all_ya[[i]]$mean
+  mean_start <- mean(mean_vals[1:start_point], na.rm = TRUE)
+  mean_end <- mean(mean_vals[end_point:(length(mean_vals)-1)], na.rm = TRUE)
+  MST_mean[i, 1] <- mean_start
+  MST_mean[i, 2] <- mean_end
+}
+MST_mean_ya <- as.data.frame(MST_mean)
+
+cbind(hr_ya,med_6_ya,turning_ya,MST_mean_ya)
+}, error = function(e) {
+    subgroup_errors[[cla]] <<- conditionMessage(e)
+    message("亚组 ", ya_name[cla], " 报错: ", e$message)
+    NULL
+  })
+  result_ya_all[cla] <- list(result_ya)
+}
+saveRDS(result_ya_all,file.path(data_dir,"ya/result_ya_all.rds"))
+result_ya_all<-readRDS(file.path(data_dir,"ya/result_ya_all.rds"))
+for(m in 1:3){
+table_ya_tran <- do.call(rbind, lapply(seq_along(result_ya_all), function(i) {
+  df <- result_ya_all[[i]]
+  if (is.null(df)) return(NULL)
+  res <- df[m, , drop = FALSE]
+  res <- cbind(Subgroup = names(result_ya_all)[i], res, stringsAsFactors = FALSE)
+  return(res)
+}))
+write.csv(table_ya_tran,file.path(data_dir,paste0("ya/table_ya_tran_",m,".csv")),row.names = FALSE)
+}
+end.rcode-->
+
+#亚组结果绘图
+<!--begin.rcode
+library(ggplot2)
+supp_dir<-file.path(data_dir, "supp")
+# 每类亚组仍按原始中文文件夹名读取
+group_sets <- list(
+  sex = c("男", "女"),
+  marital_status = c("离异或丧偶", "未婚", "已婚有配偶"),
+  ethnicity = c("汉族", "少数民族"),
+  education = c("初中", "高中及以上", "小学及以下"),
+  age_group = c("M_E", "youth", "Teenager"),
+  detection_time = c("new", "old")
+)
+
+# 图中显示的英文标签
+subgroup_labels <- c(
+  "男" = "Male",
+  "女" = "Female",
+  "离异或丧偶" = "Divorced or widowed",
+  "未婚" = "Unmarried",
+  "已婚有配偶" = "Married",
+  "汉族" = "Han nationality",
+  "少数民族" = "Ethnic minorities",
+  "初中" = "Junior high school",
+  "高中及以上" = "Senior high school and above",
+  "小学及以下" = "Primary school and below",
+  "M_E" = "Middle-aged and older adults (46–64)",
+  "youth" = "Adults (19–45)",
+  "Teenager" = "Adolescents (10–18)",
+  "new" = "Early detection",
+  "old" = "Late detection"
+)
+
+# 只绘制第1、3、4个路径
+transition_info <- data.frame(
+  index = c(1L, 3L, 4L),
+  title = c("PHIV-AHD", "PHIV-Death", "AHD-Death"),
+  stringsAsFactors = FALSE
+)
+
+# 输出目录
+figure_dir <- file.path(data_dir, "supp")
+dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
+
+# 按组别数量生成颜色
+group_palette <- c(
+  "#3977D5", "#A15BC4", "#E58A1F",
+  "#35A879", "#D65F5F", "#4FA3B8"
+)
+
+# 提取一条路径的HR均值和区间
+# 假设每个路径list的前三列依次为HR均值、95% CI下限、95% CI上限
+get_hr_curve <- function(bcmc_fit_all, transition_index, subgroup) {
+  if (length(bcmc_fit_all) < transition_index) {
+    stop("bcmc_fit_all 缺少第 ", transition_index, " 个路径list。")
+  }
+
+  z <- as.data.frame(bcmc_fit_all[[transition_index]])
+
+  if (nrow(z) != 155L || ncol(z) < 3L) {
+    stop(
+      subgroup, " 的路径 ", transition_index,
+      " 结果应至少为155行、3列；实际为 ",
+      nrow(z), "行、", ncol(z), "列。"
+    )
+  }
+
+  z <- z[, 1:3, drop = FALSE]
+
+  data.frame(
+    month = seq_len(155L),
+    HR = as.numeric(z[[1]]),
+    lower = as.numeric(z[[2]]),
+    upper = as.numeric(z[[3]]),
+    subgroup = subgroup,
+    stringsAsFactors = FALSE
+  )
+}
+
+# 逐亚组类别、逐转移路径绘图
+for (category in names(group_sets)) {
+  subgroups <- group_sets[[category]]
+
+  english_labels <- unname(subgroup_labels[subgroups])
+  if (anyNA(english_labels)) {
+    stop("以下亚组缺少英文标签：",
+         paste(subgroups[is.na(english_labels)], collapse = ", "))
+  }
+
+  category_colors <- setNames(
+    group_palette[seq_along(subgroups)],
+    english_labels
+  )
+
+  for (tr in seq_len(nrow(transition_info))) {
+    transition_index <- transition_info$index[tr]
+    transition_title <- transition_info$title[tr]
+
+    plot_data <- do.call(
+      rbind,
+      lapply(subgroups, function(subgroup) {
+        ya_dir <- file.path(data_dir, "ya", subgroup)
+        rds_file <- file.path(ya_dir, "bcmc_fit_all.rds")
+
+        if (!file.exists(rds_file)) {
+          stop("找不到文件：", rds_file)
+        }
+
+        bcmc_fit_all <- readRDS(rds_file)
+
+        get_hr_curve(
+          bcmc_fit_all = bcmc_fit_all,
+          transition_index = transition_index,
+          subgroup = subgroup
+        )
+      })
+    )
+
+    plot_data$subgroup_label <- factor(
+      unname(subgroup_labels[plot_data$subgroup]),
+      levels = english_labels
+    )
+
+    p <- ggplot(
+      plot_data,
+      aes(x = month, y = HR, color = subgroup_label, fill = subgroup_label)
+    ) +
+      geom_ribbon(
+        aes(ymin = lower, ymax = upper),
+        alpha = 0.16,
+        color = NA
+      ) +
+      geom_line(linewidth = 0.9) +
+      scale_color_manual(
+        name = "Subgroup",
+        values = category_colors,
+        drop = FALSE
+      ) +
+      scale_fill_manual(
+        name = "Subgroup",
+        values = category_colors,
+        drop = FALSE
+      ) +
+      scale_x_continuous(
+        breaks = seq(0, 150, by = 25),
+        limits = c(1, 155)
+      ) +
+      labs(
+        title = transition_title,
+        x = "Duration time (Month)",
+        y = "Hazard ratio (HR)"
+      ) +
+      theme_bw() +
+      theme(
+        panel.grid = element_blank(),
+        panel.border = element_blank(),
+        axis.line = element_line(color = "black", linewidth = 1),
+        axis.ticks = element_line(color = "black", linewidth = 0.8),
+        axis.text = element_text(color = "black", face = "bold", size = 12),
+        axis.title = element_text(color = "black", face = "bold"),
+        plot.title = element_text(hjust = 0.5, face = "bold"),
+        legend.title = element_text(face = "bold"),
+        legend.position = "bottom"
+      )
+
+    print(p)
+
+    output_file <- file.path(
+      supp_dir,
+      paste0(category, "_", transition_title, ".pdf")
+    )
+
+    ggsave(
+      filename = output_file,
+      plot = p,
+      width = 5,
+      height = 5,
+      device = "pdf"
+    )
+  }
+}
+end.rcode-->
+
+#Part6: imputation
+<!--begin.rcode
+# Separate reproducibility module for multiple-imputation analyses.
+# MI module reruns state construction, BCMC, Part 4 simulations, and Figure 2/3
+# summaries separately for each completed dataset.
+run_started_at <- Sys.time()
+run_log_file <- file.path(output_dir, "run_3.log")
+log_con <- file(run_log_file, open="wt")
+sink(log_con, split=TRUE)
+sink(log_con, type="message")
+cat("Run ID:", run_id, "\nInput:", input_dir, "\nOutput:", output_dir,
+    "\nStarted:", format(run_started_at, tz="Asia/Shanghai"), "\n")
+main_script_dir <- tryCatch(
+  dirname(normalizePath(knitr::current_input())),
+  error=function(e) getwd()
+)
+supplemental_name <- "supplemental_mi_projection(2).R"
+candidates <- c(
+  file.path(input_dir, supplemental_name),
+  file.path(main_script_dir, supplemental_name)
+)
+existing <- candidates[file.exists(candidates)]
+if (!length(existing)) stop("Cannot find supplemental_mi_projection.R")
+source(existing[1])
+
+if (exists("flw_mids") && inherits(flw_mids, "mids")) {
+  imputed_data <- mice::complete(flw_mids, action = "all")
+  # Imputation 1 is the primary analysis above; Part 6 runs only imputations 2-5.
+#1.
+  mi_ids <- if (length(imputed_data) > 1L) seq.int(2L, length(imputed_data)) else integer()
+  mi_results <- lapply(mi_ids, function(i) {
+    run_full_pipeline(imputed_data[[i]], imp_id = i)
+  })
+  names(mi_results) <- paste0("imputation_", mi_ids)
+  saveRDS(mi_results, file.path(data_dir, "mi_results.rds"))
+#2.
+  # turning_points 是 data.frame，可直接按插补集合并。
+  mi_results<-readRDS(file.path(data_dir, "mi_results.rds"))
+  mi_turning_points <- do.call(rbind,lapply(mi_results, `[[`, "turning_points"))
+  # 汇总各插补集的转折点位置。
+  mi_turning_point_comparison <- do.call(rbind,lapply(sort(unique(mi_turning_points$transition)), function(tr) {
+      z <- mi_turning_points[mi_turning_points$transition == tr,,drop = FALSE]
+      summarize_boundary <- function(variable) {
+        x <- as.numeric(z[[variable]])
+        x <- x[is.finite(x)]
+        c(n = length(x),
+          mean = if (length(x)) mean(x) else NA_real_,
+          sd = if (length(x) > 1L) stats::sd(x) else NA_real_,
+          min = if (length(x)) min(x) else NA_real_,
+          max = if (length(x)) max(x) else NA_real_)
+      }
+      start <- summarize_boundary("median_start_month")
+      end <- summarize_boundary("median_end_month")
+      data.frame(
+        transition = tr,n_imputations_start = unname(start["n"]),
+        mean_start_month = unname(start["mean"]),sd_start_month = unname(start["sd"]),
+        min_start_month = unname(start["min"]),max_start_month = unname(start["max"]),
+        n_imputations_end = unname(end["n"]),mean_end_month = unname(end["mean"]),
+        sd_end_month = unname(end["sd"]),min_end_month = unname(end["min"]),
+        max_end_month = unname(end["max"])
+      )
+    })
+  )
+  write.csv(mi_turning_point_comparison,
+            file.path(data_dir, "mi_turning_point_comparison.csv"),row.names = FALSE)
+}
+
+# Save reproducibility records after the complete run.
+writeLines(capture.output(sessionInfo()), file.path(data_dir, "sessionInfo.txt"))
+installed <- utils::installed.packages()
+package_table <- data.frame(Package=installed[, "Package"], Version=installed[, "Version"],
+                            row.names=NULL, stringsAsFactors=FALSE)
+write.csv(package_table, file.path(data_dir, "package_versions.csv"), row.names=FALSE)
+#seed_manifest <- data.frame(
+#  component=c("state construction", "BCMC chains", "main projection cohort", "MI BCMC", "MI projection"),
+#  seed_or_rule=c("123", "seed_base=20261010 + 10000*transition + chain_id",
+#                 as.character(main_projection_seed),
+#                 "20261010 + imputation_id*100000",
+#                 "20261010 + imputation_id*1000000"))
+#write.csv(seed_manifest, file.path(data_dir, "random_seed_manifest.csv"), row.names=FALSE)
+run_finished_at <- Sys.time()
+cat("Run finished:", format(run_finished_at, tz="Asia/Shanghai"), "\n")
+sink(type="message")
+sink()
+close(log_con)
+end.rcode-->
+
+
+
+
